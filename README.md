@@ -2,7 +2,7 @@
 
 [![DOI](https://img.shields.io/badge/DOI-10.3390/chemistry7060201-B31B1B)](https://doi.org/10.3390/chemistry7060201)
 [![PyPI version](https://img.shields.io/pypi/v/cqpes)](https://pypi.org/project/cqpes/)
-[![License](https://img.shields.io/pypi/l/cqpes)](https://github.com/cqpes/cqpes-legacy/blob/main/LICENSE)
+[![GitHub license](https://img.shields.io/github/license/CQPES/cqpes-legacy)](https://github.com/CQPES/cqpes-legacy/blob/main/LICENSE)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/CQPES/cqpes-legacy)
 [![zread](https://img.shields.io/badge/Ask_Zread-_.svg?style=flat&color=00b0aa&labelColor=000000&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB3aWR0aD0iMTYiIGhlaWdodD0iMTYiIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZD0iTTQuOTYxNTYgMS42MDAxSDIuMjQxNTZDMS44ODgxIDEuNjAwMSAxLjYwMTU2IDEuODg2NjQgMS42MDE1NiAyLjI0MDFWNC45NjAxQzEuNjAxNTYgNS4zMTM1NiAxLjg4ODEgNS42MDAxIDIuMjQxNTYgNS42MDAxSDQuOTYxNTZDNS4zMTUwMiA1LjYwMDEgNS42MDE1NiA1LjMxMzU2IDUuNjAxNTYgNC45NjAxVjIuMjQwMUM1LjYwMTU2IDEuODg2NjQgNS4zMTUwMiAxLjYwMDEgNC45NjE1NiAxLjYwMDFaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik00Ljk2MTU2IDEwLjM5OTlIMi4yNDE1NkMxLjg4ODEgMTAuMzk5OSAxLjYwMTU2IDEwLjY4NjQgMS42MDE1NiAxMS4wMzk5VjEzLjc1OTlDMS42MDE1NiAxNC4xMTM0IDEuODg4MSAxNC4zOTk5IDIuMjQxNTYgMTQuMzk5OUg0Ljk2MTU2QzUuMzE1MDIgMTQuMzk5OSA1LjYwMTU2IDE0LjExMzQgNS42MDE1NiAxMy43NTk5VjExLjAzOTlDNS42MDE1NiAxMC42ODY0IDUuMzE1MDIgMTAuMzk5OSA0Ljk2MTU2IDEwLjM5OTlaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik0xMy43NTg0IDEuNjAwMUgxMS4wMzg0QzEwLjY4NSAxLjYwMDEgMTAuMzk4NCAxLjg4NjY0IDEwLjM5ODQgMi4yNDAxVjQuOTYwMUMxMC4zOTg0IDUuMzEzNTYgMTAuNjg1IDUuNjAwMSAxMS4wMzg0IDUuNjAwMUgxMy43NTg0QzE0LjExMTkgNS42MDAxIDE0LjM5ODQgNS4zMTM1NiAxNC4zOTg0IDQuOTYwMVYyLjI0MDFDMTQuMzk4NCAxLjg4NjY0IDE0LjExMTkgMS42MDAxIDEzLjc1ODQgMS42MDAxWiIgZmlsbD0iI2ZmZiIvPgo8cGF0aCBkPSJNNCAxMkwxMiA0TDQgMTJaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik00IDEyTDEyIDQiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIxLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgo8L3N2Zz4K&logoColor=ffffff)](https://zread.ai/CQPES/cqpes-legacy)
 
@@ -26,10 +26,10 @@ Run the installer:
 
 ```bash
 # cpu version
-$ bash ./cqpes-cpu-2.1.0-Linux-x86_64.sh
+$ bash ./cqpes-cpu-2.3.0-Linux-x86_64.sh
 # cuda version
-$ cat cqpes-cu129-2.1.0-Linux-x86_64.sh.part* > cqpes-cu129-2.1.0-Linux-x86_64.sh
-$ bash ./cqpes-cu129-2.1.0-Linux-x86_64.sh
+$ cat cqpes-cu129-2.3.0-Linux-x86_64.sh.part* > cqpes-cu129-2.3.0-Linux-x86_64.sh
+$ bash ./cqpes-cu129-2.3.0-Linux-x86_64.sh
 ```
 
 ### Step 2: Install CQPES
@@ -85,7 +85,7 @@ options:
 
 CQPES provides a unified Command Line Interface (CLI) for the entire PES development lifecycle: from data preparation and training, to model evaluation and dynamic simulations.
 
-You can try the following steps in directory `example/CH4`!
+You can try the following steps in directory `examples/CH4`!
 
 ## Step 0. Choose Your Backend
 
@@ -120,7 +120,32 @@ Follow the interactive prompts to configure your molecular system (e.g., `4 1` f
 
 ### Step 2: Prepare Dataset
 
-Organize your raw structural data in standard xyz format and your corresponding energies (in Hartree) in a .dat file. Pack them into efficient NumPy arrays using the prepare command:
+Two input formats are supported for the raw data:
+
+**Legacy plain-text** - a standard xyz file plus a plain-text file of absolute electronic energies (one per frame, in **Hartree**). A reference energy is subtracted (`ref_energy` in the config, default: the dataset minimum) and the dataset stores `V = (E - E_ref)` in eV together with the reference:
+
+```json
+{
+    "xyz": "rawdata/CH4.xyz",
+    "energy": "rawdata/CH4_CCSD-T.dat",
+    "ref_energy": null,
+    "alpha": 1.0,
+    "output": "data"
+}
+```
+
+**extxyz** - a single self-describing extxyz file; point `xyz` and `energy` at the same file and the embedded energies (in **eV**, ASE convention) are used **as-is**: they are V, the quantity the PES reproduces verbatim - no reference is subtracted and `ref_energy` is ignored:
+
+```json
+{
+    "xyz": "rawdata/CH4.extxyz",
+    "energy": "rawdata/CH4.extxyz",
+    "alpha": 1.0,
+    "output": "data"
+}
+```
+
+Pack them into efficient NumPy arrays using the prepare command:
 
 `MSA`:
 
@@ -146,6 +171,100 @@ Train the PIP-NN model using Levenberg-Marquardt (LM) or other optimizers define
 
 The trained models and training logs will be saved in a timestamped output path for model, e.g., `model_20260315_123751`.
 
+The training log reports physical-unit errors alongside the scaled LM loss: `E_MAE/E_RMSE` in meV and, for force-aided fits, `F_MAE/F_RMSE` in meV/Angstrom.
+ 
+#### Weighting Function
+ 
+By default, all samples are weighted equally. To emphasize specific energy regions (e.g., near the potential well), provide a custom weighting function via the `-w` / `--weighting` flag:
+ 
+```bash
+(cqpes-env)$ cqpes train config/train.json -w weighting.py
+```
+
+If the flag is omitted, CQPES reports that uniform weighting is active.
+
+#### Force-Aided Fitting (Gradients)
+
+CQPES can fit energies and forces simultaneously. Force-aided fitting uses a **single extxyz file**: point `xyz`, `energy` and `force` at the same file in your `prepare.json`:
+
+```json
+{
+    "xyz": "rawdata/CH4.extxyz",
+    "energy": "rawdata/CH4.extxyz",
+    "force": "rawdata/CH4.extxyz",
+    "alpha": 1.0,
+    "output": "data"
+}
+```
+
+Coordinates, energies and forces are extracted from the file, following ASE conventions: energies in eV, forces in eV/Angstrom. The energy values are used **as-is** (they are V, the quantity the PES reproduces verbatim - no reference is subtracted, and `ref_energy` is ignored in this mode). Structures with a periodic boundary are rejected unless the cell is a vacuum box much larger than the molecule (a warning is printed).
+
+Any tool that writes extxyz works - for a DeePMD-kit dataset, four lines of `dpdata` produce it:
+
+```python
+import dpdata
+from ase.io import write
+frames = [dpdata.LabeledSystem(d, fmt="deepmd/npy").to_ase_structure()
+          for d in ["00.data/training_data", "00.data/validation_data"]]
+write("dataset.extxyz", [a for split in frames for a in split])
+```
+
+During `prepare`, the PIP Jacobian `dp/dxyz` is stored in the dataset (`dbemsav` for the `MSA` backend, forward-mode AD for `JaxPIP`). During training, the force residuals
+
+```
+F = -dV/dxyz = -(dV/dy · dX/dp · dp/dxyz) · (dy/dX)
+```
+
+are assembled per sample — `dy/dX` via an analytic matmul chain, the constant factors folded into a scale vector — and appended to the LM residual vector, so `tf_levenberg_marquardt` fits energies and forces in one shot (fully FP64).
+
+Both residual blocks are normalized to O(1) before fitting: energies via the min-max scaling to `[-1, 1]`, forces by their dataset RMS (DeePMD-style `sigma_F`), so the loss is
+
+```
+loss = MSE(ΔE / s_E) + force_weight · MSE(ΔF / F_rms)
+```
+
+and `fit.force_weight` in `train.json` is a dataset-independent relative weight (`1` balances the two relative errors). The "physical" balance where a 1 meV/Å force error counts the same as a 1 meV energy error corresponds to `force_weight = (F_rms / s_E)²` with `s_E = (V_max - V_min) / 2` — about `98` for the CH₄ example below.
+
+See [`examples/CH4-with-forces`](examples/CH4-with-forces) (DeePMD data) and [`examples/CH4-MSA-2.0`](examples/CH4-MSA-2.0) (MSA-2.0 `geom.inp` data) for complete runs.
+
+#### Optimizer Engines: `lm` vs `rnc-lm`
+
+The `train.json` config selects the LM engine by top-level config key. The two keys are **mutually exclusive** (specifying both raises a `ValueError`); if neither is present, the legacy `lm` defaults are used, so every pre-2.4 config runs exactly as before.
+
+- `"lm"` -- the upstream [`tf_levenberg_marquardt`](https://github.com/fyusr/tf_levenberg_marquardt) package, unchanged: classic damped LM with retry.
+- `"rnc-lm"` -- the bundled RNC-LM engine (Ref. (6)): trust-ratio step control with curve-length backtracking and ρ-driven damping, second-order geodesic curvature correction, and two safety valves (soft geodesic trust gate `alpha_ga`, damping floor `lambda_min`). Reuses a single Cholesky factorization per direction for all coefficient solves.
+
+The selected engine is declared at the top of the training log (`[ENGINE] tf_levenberg_marquardt` or `[ENGINE] cqpes.lm`).
+
+Example `rnc-lm` section (validated production defaults; fields not listed take these values):
+
+```json
+{
+    "network": { "layers": [32, 64], "activation": "tanh" },
+    "fit":     { "lr": 0.5, "epoch": 1000, "batch_size": -1 },
+    "rnc-lm": {
+        "adaptive_scaling": true,
+        "fletcher": false,
+        "solve_method": "solve",
+        "jacobian_max_num_rows": 1000,
+        "step_control": "trust_ratio",
+        "eta_acc": 0.1,
+        "max_t_retries": 3,
+        "rnc_order": 2,
+        "fd_h_rel": 1e-5,
+        "alpha_ga": 0.75,
+        "lambda_min": 1e-8
+    }
+}
+```
+
+Field notes:
+
+- `step_control` -- `"trust_ratio"` (default): the accepted LM direction is realized as a curved path θ(t) = θ + t·d1 + t²/2·d2 with curve length t ∈ (0, 1]; on overshoot the length is shortened by quadratic interpolation (three retries at most) before the damping factor is touched. `"classic"` restores the upstream strict-decrease + damping-retry behavior verbatim.
+- `rnc_order` -- `1` = straight-line update; `2` (default) adds the second-order geodesic correction c2 = G⁻¹(−JᵀR2) (R2 estimated by an FP64 central difference, JᵀR2 by one frozen-cotangent VJP; both reuse the same Cholesky factor).
+- `lambda_min` -- floor for the λ/3 damping branch. Response sweep on H + H₂S: 1e-10 overfits (validation detaches, MaxErr spikes), 1e-7 caps the fit depth; **1e-8 is the validated sweet spot** and the default.
+- `alpha_ga` -- soft gate capping ‖d2/2‖ at `alpha_ga·‖d1‖`, guarding null-space overshoot of the curvature term in sparsely sampled directions.
+
 ### Step 4. Model Evaluation
 
 Evaluate the accuracy of your trained PES against the test set:
@@ -156,6 +275,8 @@ Evaluate the accuracy of your trained PES against the test set:
 
 This will automatically compute MAE, MSE, and RMSE for your training, validation, and test subsets. Additionally, fitting error scatter plots and histograms will be generated and saved in the model path for visual diagnostics.
 
+For datasets with forces, a second table reports force MAE/RMSE/MaxErr (meV/Angstrom) together with the per-frame force-norm error and the cosine similarity between predicted and reference force vectors.
+
 ### Step 5. Model Export
 
 CQPES can be exported in 2 formats:
@@ -163,7 +284,6 @@ CQPES can be exported in 2 formats:
 - Standard Keras `h5` format, required by `predict` and `run` commands if `MSA` backend used.
 - Experimental `JaxPIP` format, required by `predict` and `run` commands if `JaxPIP` backend used.
 - Legacy `potfit` plain text format, compatible with fortran interface for software like Polyrate, VENUS96C, or Caracal.
-- New
 
 ```bash
 (cqpes-env)$ cqpes export -t h5 model_20260315_123751/
@@ -204,11 +324,11 @@ from cqpes import CQPESPot, CQPESCalculator
 
 ### Fortran
 
-[`example/CH4/interface/Fortran`](https://github.com/CQPES/cqpes-legacy/tree/main/example/CH4/interface/Fortran)
+[`examples/CH4/interface/Fortran`](https://github.com/CQPES/cqpes-legacy/tree/main/examples/CH4/interface/Fortran)
 
 ### Gaussian
 
-[`example/CH4/interface/Gaussian`](https://github.com/CQPES/cqpes-legacy/tree/main/example/CH4/interface/Gaussian)
+[`examples/CH4/interface/Gaussian`](https://github.com/CQPES/cqpes-legacy/tree/main/examples/CH4/interface/Gaussian)
 
 ### Polyrate
 
@@ -216,7 +336,7 @@ from cqpes import CQPESPot, CQPESCalculator
 
 ### VENUS96
 
-[`example/CH4/interface/VENUS96C`](https://github.com/CQPES/cqpes-legacy/tree/main/example/CH4/interface/VENUS96C)
+[`examples/CH4/interface/VENUS96C`](https://github.com/CQPES/cqpes-legacy/tree/main/examples/CH4/interface/VENUS96C)
 
 ### Caracal
 
@@ -227,3 +347,4 @@ from cqpes import CQPESPot, CQPESCalculator
 - (3) Jiang, B.; Guo, H. Permutation Invariant Polynomial Neural Network Approach to Fitting Potential Energy Surfaces. _J. Chem. Phys._ **2013**, _139_ (5). https://doi.org/10.1063/1.4817187.
 - (4) Li, J.; Jiang, B.; Guo, H. Permutation Invariant Polynomial Neural Network Approach to Fitting Potential Energy Surfaces. II. Four-Atom Systems. _J. Chem. Phys._ **2013**, _139_ (20). https://doi.org/10.1063/1.4832697.
 - (5) Li, J.; Song, K.; Li, J. CQPES: A GPU-Aided Software Package for Developing Full-Dimensional Accurate Potential Energy Surfaces by Permutation-Invariant-Polynomial Neural Network. _Chemistry (Basel)_ **2025**, _7_ (6), 201. https://doi.org/10.3390/chemistry7060201.
+- (6) Liu, J.; Zhang, D. H. Higher-Order Geometric Updates for Levenberg-Marquardt Method via Riemann Normal Coordinates. arXiv [cs.LG], 2026. https://doi.org/10.48550/arXiv.2607.07623.

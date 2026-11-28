@@ -2,7 +2,7 @@ import argparse
 import sys
 import warnings
 from importlib.metadata import PackageNotFoundError, version
-from typing import Literal
+from typing import Literal, Optional
 
 import argcomplete
 
@@ -96,6 +96,13 @@ def main() -> None:
     train_parser.add_argument(
         "config",
         help="Path to train.json",
+    )
+
+    train_parser.add_argument(
+        "-w",
+        "--weighting",
+        default=None,
+        help="Path to custom weighting function (.py)",
     )
 
     # 3. test
@@ -217,8 +224,10 @@ def main() -> None:
     ctrl_group.add_argument(
         "--fmax",
         type=float,
-        default=1.0e-05,
-        help="Force threshold (eV/Ang) for Opt & TS",
+        default=None,
+        help=(
+            "Force threshold (eV/Ang). Default: 1e-05 for Opt/TS, 0.05 for IRC"
+        ),
     )
 
     # (2) freq
@@ -238,6 +247,14 @@ def main() -> None:
             "Displacement (Ang) for frequency analysis.\n"
             "Gaussian-recommended value. (https://gaussian.com/freq)"
         ),
+    )
+
+    # (2.5) irc
+    task_group.add_argument(
+        "--irc",
+        action="store_true",
+        default=False,
+        help="Intrinsic Reaction Coordinate from a TS geometry (requires sella)",
     )
 
     # (3) md
@@ -299,7 +316,7 @@ def main() -> None:
                 basis_file=args.jaxpip,
             )
     elif args.command == "train":
-        _run_train(args.config)
+        _run_train(args.config, weighting=args.weighting)
     elif args.command == "test":
         _run_test(args.workdir, unit=args.unit)
     elif args.command == "export":
@@ -362,6 +379,7 @@ def _run_prepare_jaxpip(
 
 def _run_train(
     config_path: str,
+    weighting: Optional[str] = None,
 ) -> None:
     from cqpes.pipeline.train import run_train
     from cqpes.types.train import TrainConfig
@@ -370,7 +388,7 @@ def _run_train(
         print_header("TRAINING PIP-NN")
 
         config = TrainConfig.from_json(config_path)
-        run_train(config)
+        run_train(config, weighting=weighting)
 
     except Exception as e:
         print(f"\n[ERROR] Training failed: {e}", file=sys.stderr)
@@ -437,9 +455,25 @@ def _run_tasks(
     from cqpes.pipeline.run import run_task
 
     try:
-        run_task(args)
+        run_task(
+            workdir=args.workdir,
+            xyz=args.xyz,
+            opt=args.opt,
+            fmax=args.fmax,
+            freq=args.freq,
+            freq_delta=args.freq_delta,
+            md=args.md,
+            temp=args.temp,
+            dt=args.dt,
+            steps=args.steps,
+            output=args.output,
+            irc=args.irc,
+        )
     except Exception as e:
-        print(f"\n[ERROR] Task excution failed: {e}", file=sys.stderr)
+        print(
+            f"\n[ERROR] Task execution failed: {type(e).__name__}: {e}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
 
