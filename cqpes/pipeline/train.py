@@ -66,6 +66,89 @@ def _load_weighting_func(
     raise ImportError(f"[FATAL] Failed to load module from '{weight_path}'.")
 
 
+def _evaluate_weights(
+    weighting_func: Callable[[float], float],
+    V: np.ndarray,
+) -> np.ndarray:
+    """Evaluate a pluggable weighting function on the target energies.
+
+    Single source of truth for ``cqpes train -w`` and ``cqpes transfer -w``
+    so the two pipelines cannot drift in how weights are *validated*: every
+    weight must be finite and non-negative (a negative weight would make the
+    transfer objective non-PSD, and ``sqrt(w)`` NaN).
+
+    NOTE: the two pipelines still *use* the weights differently -- `train`
+    passes them to keras as ``sample_weight`` (metrics only, see the call site
+    in ``run_train``), while ``transfer`` folds ``sqrt(w)`` into the residual
+    (a genuine weighted least squares).  See the weighting block in
+    ``pipeline/transfer.py`` for the full explanation.
+    """
+    weights = np.fromiter(
+        (weighting_func(v) for v in V),
+        dtype=np.float64,
+        count=len(V),
+    )
+
+    if weights.shape != (len(V),):
+        raise ValueError(
+            f"The weighting function returned {weights.size} weights for "
+            f"{len(V)} samples."
+        )
+
+    if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
+        finite = weights[np.isfinite(weights)]
+        lo = f"{finite.min():g}" if finite.size else "n/a"
+        hi = f"{finite.max():g}" if finite.size else "n/a"
+        raise ValueError(
+            "The weighting function must return finite, non-negative weights "
+            f"(got min={lo}, max={hi})."
+        )
+
+    mean = float(weights.mean()) if weights.size else 0.0
+
+    if mean <= 0.0:
+        raise ValueError(
+            "The weighting function returned all-zero weights: the weighted "
+            "problem is degenerate (no residual carries any information)."
+        )
+
+    # A weighting function is defined only up to a constant factor, so we
+    # normalise to mean 1.  This is a no-op for every current consumer (Keras'
+    # weighted mean and `_ecef_metrics`' wRMSE both use weight *ratios*), and
+    # it is what makes the transition to objective-level weighting safe: the
+    # damped normal equations become J^T W J + lambda D, which scales with
+    # w while lambda*D does not, so the absolute scale of w must not be free.
+    return weights / mean
+
+
+def _normalise_weights_per_split(
+    weights: np.ndarray,
+    subset_idx_map: Dict[str, np.ndarray],
+) -> np.ndarray:
+    """Normalise the weights of each split to mean 1.
+
+    A weighting function is defined only up to a constant factor.  The LM
+    engine normalises whatever batch it receives (``Trainer._as_sample_weight``),
+    so for full-batch fits the *fitted* loss already uses mean-1 weights; this
+    helper makes the *reported* numbers agree with it as well: with mean-1
+    weights per split, Keras' weighted mean ``sum(w e^2)/sum(w)`` and the
+    trainer's ``mean(w e^2)`` are the same number, so
+    ``loss == wmse`` and ``val_loss == val_wmse``.
+    """
+    w = np.array(weights, dtype=np.float64, copy=True)
+
+    for idx in subset_idx_map.values():
+        if len(idx) == 0:
+            continue
+
+        mean = float(w[idx].mean())
+
+        if mean > 0.0:
+            w[idx] /= mean
+
+    return w
+
+
 def _split_dataset(
     indices: np.ndarray,
     split_ratio: List[float],
@@ -194,12 +277,14 @@ def run_train(
         force_weight = config.fit.force_weight
         fit_x, fit_y = X, y
 
-    # 4. weighting
-    weights = np.fromiter(
-        (weighting_func(v) for v in V),
-        dtype=np.float64,
-        count=len(V),
-    )
+    # 4. weighting -- a genuine weighted least-squares problem.
+    # The weight enters the residual inside the engine
+    # (``Trainer._residuals``: r = sqrt(w) * (y - pred)), so it changes the
+    # Jacobian, J^T W J, the RNC coefficients and the fitted objective; the
+    # metrics / early stopping / checkpoint selection follow automatically
+    # (`monitor="val_wmse"` keeps its contract).
+    weights = _evaluate_weights(weighting_func, V)
+    weights = _normalise_weights_per_split(weights, subset_idx_map)
 
     # 5. build network
     if has_forces:

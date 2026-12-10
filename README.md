@@ -62,15 +62,16 @@ For beginners and developers, or offline environments, clone the repository and 
 
 ```bash
 (cqpes-env)$ cqpes -h
-usage: cqpes [-h] [-v] {prepare,train,test,export,predict,run} ...
+usage: cqpes [-h] [-v] {prepare,train,transfer,test,export,predict,run} ...
 
 CQPES: GPU-Aided Potential Energy Surface Development Toolkit
 
 positional arguments:
-  {prepare,train,test,export,predict,run}
+  {prepare,train,transfer,test,export,predict,run}
                         Sub-commands
     prepare             Prepare dataset from raw files
     train               Train PIP-NN model via Keras & TensorFlow
+    transfer            Refine a trained PIP-NN PES by transfer learning
     test                Evaluate model performance and plot errors
     export              Export trained model for dynamics interfaces
     predict             Predict energies for a given XYZ trajectory
@@ -183,6 +184,8 @@ By default, all samples are weighted equally. To emphasize specific energy regio
 
 If the flag is omitted, CQPES reports that uniform weighting is active.
 
+> **What the weights do (v2.5, `train` and `transfer` identical).** `-w` defines a **weighted least-squares** problem. The weight enters the residual inside the engine (`Trainer._residuals`: `r = sqrt(w) * (y - pred)`), so it changes the Jacobian (`JᵀWJ`), the LM/RNC solution and the fitted objective — exactly as `∑ w·(y−pred)²`. Weights are normalised to mean 1 (per split), which makes an overall rescaling of the weighting function a no-op (important because `λ·D` does not scale with `w`) and makes `loss == wmse` and `val_loss == val_wmse`; `mse` remains the unweighted reference. `val_wmse` still drives early stopping and the checkpoint selection (`monitor="val_wmse"`, `save_best_only`). Without `-w` every weight is 1 and the results are bit-identical to v2.4.0.
+
 #### Force-Aided Fitting (Gradients)
 
 CQPES can fit energies and forces simultaneously. Force-aided fitting uses a **single extxyz file**: point `xyz`, `energy` and `force` at the same file in your `prepare.json`:
@@ -265,7 +268,103 @@ Field notes:
 - `lambda_min` -- floor for the λ/3 damping branch. Response sweep on H + H₂S: 1e-10 overfits (validation detaches, MaxErr spikes), 1e-7 caps the fit depth; **1e-8 is the validated sweet spot** and the default.
 - `alpha_ga` -- soft gate capping ‖d2/2‖ at `alpha_ga·‖d1‖`, guarding null-space overshoot of the curvature term in sparsely sampled directions.
 
-### Step 4. Model Evaluation
+### Step 4: Transfer Learning (Optional)
+
+`cqpes transfer` refines an already trained PES against a small high-level data set (e.g. a composite CCSD(T)-F12/CBS plus post-CCSD(T) correction). The frozen trunk keeps the global representation learned from the large low-level data set, while the trailing Dense layer(s) adapt the PES to the high-level energies. This is useful when:
+
+- the low-level PES already covers the full configuration space;
+- the high-level correction is small and smooth;
+- high-level single points are expensive, so the high-level set is much smaller than the low-level training set.
+
+The high-level data set is prepared like any other data set, but it **must use the same PIP basis, `alpha` and atom ordering as the parent**:
+
+```json
+{
+    "xyz": "rawdata/high_level.xyz",
+    "energy": "rawdata/high_level_energy.dat",
+    "ref_energy": 0.0,
+    "alpha": 2.1,
+    "output": "high_data"
+}
+```
+
+```bash
+(cqpes-env)$ cqpes prepare config/prepare_high.json --jaxpip MOL_basis.json.gz
+```
+
+Point `transfer.json` at the parent workspace (or at its `export/` directory) and at the prepared high-level data:
+
+```json
+{
+    "parent": "runs/F1_20261202_001621",
+    "data":   "runs/high_level/data",
+    "workdir": "runs/F1_TL",
+    "transfer": {
+        "unfreeze_last": 1
+    },
+    "fit": {"lr": 0.5, "epoch": 1000, "batch_size": -1},
+    "rnc-lm": {
+        "adaptive_scaling": false,
+        "fletcher": false,
+        "solve_method": "solve",
+        "jacobian_max_num_rows": 500,
+        "step_control": "trust_ratio",
+        "rnc_order": 2,
+        "eta_acc": 0.1,
+        "max_t_retries": 3,
+        "fd_h_rel": 1e-05,
+        "alpha_ga": 0.75,
+        "lambda_min": 0.01
+    },
+    "split": [0.9, 0.05, 0.05]
+}
+```
+
+> **The LM block is mandatory.** It is *not* inherited from the parent `train.json`. A configuration tuned for the full network (thousands of parameters, dense well-conditioned Jacobian) does not regularize a 33-65 parameter linear head on frozen features: the penultimate-feature matrix has condition number ~4e8, so an unregularized least squares gives a good in-sample fit and a much worse held-out one.
+>
+> `lambda_min` is the **damping floor** of the λ/3 branch, not weight decay. It only regularizes when it exceeds the collinearity scale of the features (smallest eigenvalue of `DᵀD` ≈ 5e-6). Values ≤ 1e-10 are also silently overridden by the engine's internal `min_value = 1e-10`, i.e. the floor is disabled; `cqpes transfer` warns about both cases. For a linear head start from `lambda_min = 1e-2` and check the held-out error.
+
+```bash
+(cqpes-env)$ cqpes transfer transfer.json
+```
+
+Optional sample weighting uses the same pluggable mechanism as `cqpes train -w`:
+
+```bash
+(cqpes-env)$ cqpes transfer transfer.json -w examples/transfer/weighting.py
+```
+
+The weighting file defines `def weighting(v): ...`, where `v` is the high-level target energy in eV. Without `-w`, all high-level points are weighted equally. See [`examples/transfer/weighting.py`](examples/transfer/weighting.py) for a SynATL-style example.
+
+> **Same semantics as `cqpes train -w`.** The weights enter the fitted objective through the residual (`r = sqrt(w) · (y − y_hat)`), i.e. the TL fit is a genuine weighted least squares; they are not merely a metric. Per-split mean-1 normalisation keeps `loss == wmse` and `val_loss == val_wmse`, and the reported `wRMSE` uses the weight linearly, normalised as `sqrt(Σ w e² / Σ w)`; `transfer_info.json` records this under `weighting_semantics`. (Until v2.4 the two pipelines disagreed — `transfer` weighted the fit, `train` only the metrics; they are now aligned on the weighted fit.)
+
+The command reuses the parent's input/output scaling and PIP basis, and writes a normal CQPES workspace:
+
+```text
+runs/F1_TL_<timestamp>/
+    ckpt/                 # fine-tuned weights
+    train.json            # child config (data, network, LM engine)
+    transfer_data/        # high-level data with parent scaling
+    transfer_info.json    # frozen layers, engine, before/after errors
+```
+
+The engine is the one written in `transfer.json`: `rnc-lm` uses the bundled RNC-LM engine, `lm` uses the upstream `tf_levenberg_marquardt` engine. The `[ENGINE]` log line (which also echoes `lambda_min`) and `transfer_info.json` record the choice. For an underdetermined fit (more trainable parameters than residuals), the RNC trust-ratio step automatically falls back to the classic LM step.
+
+The result can be evaluated and exported exactly like a normal model:
+
+```bash
+(cqpes-env)$ cqpes test runs/F1_TL_<timestamp>/
+(cqpes-env)$ cqpes export -t jaxpip runs/F1_TL_<timestamp>/
+```
+
+Notes:
+
+- `unfreeze_last: 1` trains only the output layer (e.g. 71 parameters for a 44-70-70-1 network); `2` also unfreezes the last hidden layer and usually needs more high-level points.
+- The high-level set must be large enough for the number of unfrozen parameters and must cover the variability of the correction. Check the held-out split with `cqpes test` before production use.
+- Parent weights are loaded from `ckpt/*.h5`, `cpp_header/*.inc`, `export/model.h5` or `export/*.eqx` (in that order), so a workspace whose raw data directory was deleted can still be used as a parent.
+- Because the parent scaling is reused, do not re-scale or re-normalize the high-level data.
+
+### Step 5. Model Evaluation
 
 Evaluate the accuracy of your trained PES against the test set:
 
@@ -277,7 +376,7 @@ This will automatically compute MAE, MSE, and RMSE for your training, validation
 
 For datasets with forces, a second table reports force MAE/RMSE/MaxErr (meV/Angstrom) together with the per-frame force-norm error and the cosine similarity between predicted and reference force vectors.
 
-### Step 5. Model Export
+### Step 6. Model Export
 
 CQPES can be exported in 2 formats:
 
@@ -293,13 +392,13 @@ CQPES can be exported in 2 formats:
 
 The exported files will be stored in model path.
 
-### Step 6. Property Prediction
+### Step 7. Property Prediction
 
 ```bash
 (cqpes-env)$ cqpes predict model_20260315_123751 new_trajectory.xyz --output predictions.xyz
 ```
 
-### Step 7. Running Simulations
+### Step 8. Running Simulations
 
 CQPES is fully integrated with the Atomic Simulation Environment (ASE). You can perform high-level computational chemistry tasks directly via the CLI:
 

@@ -105,6 +105,24 @@ def main() -> None:
         help="Path to custom weighting function (.py)",
     )
 
+    # 2.5 transfer learning
+    transfer_parser = subparsers.add_parser(
+        "transfer",
+        help="Refine a trained PIP-NN PES by transfer learning",
+    )
+
+    transfer_parser.add_argument(
+        "config",
+        help="Path to transfer.json",
+    )
+
+    transfer_parser.add_argument(
+        "-w",
+        "--weighting",
+        default=None,
+        help="Path to custom weighting function (.py)",
+    )
+
     # 3. test
     test_parser = subparsers.add_parser(
         "test",
@@ -317,6 +335,8 @@ def main() -> None:
             )
     elif args.command == "train":
         _run_train(args.config, weighting=args.weighting)
+    elif args.command == "transfer":
+        _run_transfer(args.config, weighting=args.weighting)
     elif args.command == "test":
         _run_test(args.workdir, unit=args.unit)
     elif args.command == "export":
@@ -392,6 +412,24 @@ def _run_train(
 
     except Exception as e:
         print(f"\n[ERROR] Training failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _run_transfer(
+    config_path: str,
+    weighting: Optional[str] = None,
+) -> None:
+    from cqpes.pipeline.transfer import run_transfer
+    from cqpes.types.transfer import TransferConfig
+
+    try:
+        print_header("TRANSFER LEARNING")
+
+        config = TransferConfig.from_json(config_path)
+        run_transfer(config, weighting=weighting)
+
+    except Exception as e:
+        print(f"\n[ERROR] Transfer learning failed: {e}", file=sys.stderr)
         sys.exit(1)
 
 

@@ -165,14 +165,97 @@ class Trainer:
         self._num_variables = tf.reduce_sum(self._splits).numpy().item()
         self._num_outputs = None
 
+    def _as_sample_weight(self, sample_weight):
+        """Normalize a per-sample weight to a ``(batch, 1)`` column.
+
+        Accepts ``None``, ``(batch,)`` or ``(batch, 1)`` -- Keras hands
+        whichever the user passed to ``fit`` -- and returns a tensor of the
+        model dtype so it broadcasts onto ``(batch, num_outputs)``.
+        """
+        if sample_weight is None:
+            return None
+
+        sw = tf.convert_to_tensor(sample_weight, dtype=self.model.dtype)
+
+        if sw.shape.rank == 1:
+            sw = tf.reshape(sw, (-1, 1))
+
+        # Normalise to mean 1 *inside the engine*: the damped normal equations
+        # are J^T W J + lambda*D, and lambda*D does not scale with w, so the
+        # absolute scale of the weight file must not leak into the solution
+        # (otherwise "w" and "5w" -- the same problem -- would need different
+        # damping).  Only weight *ratios* carry information.
+        mean = tf.reduce_mean(sw)
+
+        if not bool(tf.reduce_all(mean > 0.0)):
+            raise ValueError(
+                "sample_weight must be non-negative with a positive mean."
+            )
+
+        return sw / mean
+
+    def _residuals(self, targets, outputs, sample_weight=None):
+        """Residual map of the weighted least-squares problem.
+
+        The weight enters *here* and nowhere else::
+
+            r = sqrt(w) * (y - pred)
+
+        so the objective is exactly ``1/2 * sum_i w_i ||r_i||^2``.  Every
+        downstream quantity is derived from this residual -- the Jacobian,
+        ``J^T W J``, ``J^T W r``, and the RNC coefficients ``c_n`` (which come
+        from ``_rnc2_coefficients``' own ``r0/r_plus/r_minus``) -- which is why
+        weighting must be implemented at this single point rather than by
+        passing ``sample_weight`` to a scalar loss.
+        """
+        residuals = self.loss.residuals(targets, outputs)
+
+        if sample_weight is None:
+            return residuals
+
+        # `sample_weight` is already a (batch, 1) column, normalised to mean 1
+        # by `_as_sample_weight` at the entry point (graph-mode safe: this
+        # method is called from a tf.function).
+        if (
+            residuals.shape.rank != 2
+            or residuals.shape[0] != sample_weight.shape[0]
+        ):
+            raise ValueError(
+                "Per-sample weighting needs residuals of shape (batch, "
+                f"num_outputs); got {residuals.shape} with weights "
+                f"{sample_weight.shape}."
+            )
+
+        return residuals * tf.sqrt(sample_weight)
+
+    def _loss(self, targets, outputs, sample_weight=None):
+        """Scalar loss consistent with :meth:`_residuals`.
+
+        ``mean(square(r))`` over all residuals.  Without weights this equals
+        ``self.loss(targets, outputs)`` (Keras MSE, ``SUM_OVER_BATCH_SIZE``);
+        with weights normalised to mean 1 it equals Keras' weighted MSE
+        ``sum(w e^2) / sum(w)``, so ``loss == wmse`` (see README).
+        """
+        targets, outputs, _ = compile_utils.match_dtype_and_rank(
+            targets, outputs, None
+        )
+        residuals = self._residuals(targets, outputs, sample_weight)
+
+        return tf.reduce_mean(tf.square(residuals))
+
     @tf.function
-    def _compute_jacobian(self, inputs: Tensor, targets: Tensor):
+    def _compute_jacobian(
+        self,
+        inputs: Tensor,
+        targets: Tensor,
+        sample_weight=None,
+    ):
         with tf.GradientTape(persistent=True) as tape:
             outputs = self.model(inputs, training=True)
             targets, outputs, _ = compile_utils.match_dtype_and_rank(
                 targets, outputs, None
             )
-            residuals = self.loss.residuals(targets, outputs)
+            residuals = self._residuals(targets, outputs, sample_weight)
 
         jacobians = tape.jacobian(
             residuals,
@@ -192,7 +275,12 @@ class Trainer:
 
         return jacobian, residuals, outputs
 
-    def _init_gauss_newton_overdetermined(self, inputs: Tensor, targets: Tensor):
+    def _init_gauss_newton_overdetermined(
+        self,
+        inputs: Tensor,
+        targets: Tensor,
+        sample_weight=None,
+    ):
         # Perform the following computation:
         # J, residuals, outputs = self._compute_jacobian(inputs, targets)
         # JJ = tf.linalg.matmul(J, J, transpose_a=True)
@@ -222,8 +310,15 @@ class Trainer:
 
             _inputs = inputs[i * slice_size : (i + 1) * slice_size]
             _targets = targets[i * slice_size : (i + 1) * slice_size]
+            _weights = (
+                None
+                if sample_weight is None
+                else sample_weight[i * slice_size : (i + 1) * slice_size]
+            )
 
-            J, residuals, _outputs = self._compute_jacobian(_inputs, _targets)
+            J, residuals, _outputs = self._compute_jacobian(
+                _inputs, _targets, _weights
+            )
 
             outputs_array = outputs_array.write(i, _outputs)
 
@@ -233,8 +328,13 @@ class Trainer:
         if remainder > 0:
             _inputs = inputs[num_slices * slice_size :]
             _targets = targets[num_slices * slice_size :]
+            _weights = (
+                None if sample_weight is None else sample_weight[num_slices * slice_size :]
+            )
 
-            J, residuals, _outputs = self._compute_jacobian(_inputs, _targets)
+            J, residuals, _outputs = self._compute_jacobian(
+                _inputs, _targets, _weights
+            )
 
             if num_slices > 0:
                 outputs = tf.concat([outputs_array.concat(), _outputs], axis=0)
@@ -248,8 +348,15 @@ class Trainer:
 
         return 0.0, JJ, rhs, outputs
 
-    def _init_gauss_newton_underdetermined(self, inputs, targets):
-        J, residuals, outputs = self._compute_jacobian(inputs, targets)
+    def _init_gauss_newton_underdetermined(
+        self,
+        inputs,
+        targets,
+        sample_weight=None,
+    ):
+        J, residuals, outputs = self._compute_jacobian(
+            inputs, targets, sample_weight
+        )
         JJ = tf.linalg.matmul(J, J, transpose_b=True)
         rhs = residuals
         return J, JJ, rhs, outputs
@@ -273,6 +380,7 @@ class Trainer:
         targets: Tensor,
         init_gauss_newton,
         compute_gauss_newton,
+        sample_weight=None,
     ):
         # J: Jacobian matrix not used in the overdetermined case.
         # JJ: Gauss-Newton Hessian approximation
@@ -288,7 +396,7 @@ class Trainer:
         rhs *= normalization_factor
 
         # Compute the current loss value.
-        loss = self.loss(targets, outputs)
+        loss = self._loss(targets, outputs, sample_weight)
 
         stop_training = False
         attempt = 0
@@ -329,7 +437,7 @@ class Trainer:
                 if update_computed:
                     # Compute the new loss value.
                     outputs = self.model(inputs, training=False)
-                    new_loss = self.loss(targets, outputs)
+                    new_loss = self._loss(targets, outputs, sample_weight)
 
                     if new_loss < loss:
                         # Accept the new model variables and backup them.
@@ -364,6 +472,7 @@ class Trainer:
         init_gauss_newton,
         compute_gauss_newton,
         overdetermined: bool,
+        sample_weight=None,
     ):
         """Train step with trust-ratio damping control and curve-length backtracking.
 
@@ -394,7 +503,7 @@ class Trainer:
         lr2 = lr * lr
 
         # Compute the current loss value.
-        loss = self.loss(targets, outputs)
+        loss = self._loss(targets, outputs, sample_weight)
 
         # Backup the current variables before any trial: restore_variables()
         # must never fall back to the zero-initialized backup of __init__
@@ -485,7 +594,7 @@ class Trainer:
                     # guess from the free R_k inner products (RNC-LM Eq. 22).
                     d2, t = self._rnc2_coefficients(
                         inputs, targets, outputs, updates, lr, chol,
-                        normalization_factor,
+                        normalization_factor, sample_weight,
                     )
                     if d2 is None:
                         t = 1.0
@@ -508,7 +617,7 @@ class Trainer:
             )
 
             outputs = self.model(inputs, training=False)
-            new_loss = self.loss(targets, outputs)
+            new_loss = self._loss(targets, outputs, sample_weight)
 
             # Predicted reduction of the linear model along the applied curve (Eq. 34).
             u_dd = updates_d_updates(updates)
@@ -598,6 +707,7 @@ class Trainer:
         lr: float,
         chol: Tensor,
         normalization_factor: Tensor,
+        sample_weight=None,
     ):
         """Second-order geodesic coefficient (RNC-LM Eq. 22) via central FD.
 
@@ -628,15 +738,19 @@ class Trainer:
             )
         ]
 
-        r0 = self.loss.residuals(targets, outputs)
+        r0 = self._residuals(targets, outputs, sample_weight)
 
         for v, d in zip(variables, delta_splits):
             v.assign_add(d)
-        r_plus = self.loss.residuals(targets, self.model(inputs, training=False))
+        r_plus = self._residuals(
+            targets, self.model(inputs, training=False), sample_weight
+        )
         self.restore_variables()
         for v, d in zip(variables, delta_splits):
             v.assign_sub(d)
-        r_minus = self.loss.residuals(targets, self.model(inputs, training=False))
+        r_minus = self._residuals(
+            targets, self.model(inputs, training=False), sample_weight
+        )
         self.restore_variables()
 
         R1 = (r_plus - r_minus) / (2.0 * h)
@@ -646,7 +760,9 @@ class Trainer:
 
         # b2 = J^T R2 with R2 held constant: one VJP through the residual map.
         with tf.GradientTape() as tape:
-            rv = self.loss.residuals(targets, self.model(inputs, training=False))
+            rv = self._residuals(
+                targets, self.model(inputs, training=False), sample_weight
+            )
             proj = tf.reduce_sum(rv * tf.stop_gradient(R2))
         b2_parts = tape.gradient(proj, variables)
         if b2_parts is None or any(p is None for p in b2_parts):
@@ -715,7 +831,11 @@ class Trainer:
         for variable, backup in zip(*zip_args):
             variable.assign(backup)
 
-    def train_step(self, inputs: Tensor, targets: Tensor):
+    def train_step(self, inputs: Tensor, targets: Tensor, sample_weight=None):
+        # Single normalisation/validation point (eager: keras calls this with
+        # `run_eagerly=True`, see ModelWrapper.compile).
+        sample_weight = self._as_sample_weight(sample_weight)
+
         if self._num_outputs is None:
             self._num_outputs = self._compute_num_outputs(inputs, targets)
 
@@ -724,10 +844,18 @@ class Trainer:
         overdetermined = num_residuals >= self._num_variables
 
         if overdetermined:
-            init_gauss_newton = self._init_gauss_newton_overdetermined
+            init_gauss_newton = (
+                lambda i, t: self._init_gauss_newton_overdetermined(
+                    i, t, sample_weight
+                )
+            )
             compute_gauss_newton = self._compute_gauss_newton_overdetermined
         else:
-            init_gauss_newton = self._init_gauss_newton_underdetermined
+            init_gauss_newton = (
+                lambda i, t: self._init_gauss_newton_underdetermined(
+                    i, t, sample_weight
+                )
+            )
             compute_gauss_newton = self._compute_gauss_newton_underdetermined
 
         if self.step_control == 'trust_ratio':
@@ -737,6 +865,7 @@ class Trainer:
                 init_gauss_newton,
                 compute_gauss_newton,
                 overdetermined,
+                sample_weight,
             )
         else:
             loss, outputs, attempts, stop_training = self._train_step(
@@ -744,6 +873,7 @@ class Trainer:
                 targets,
                 init_gauss_newton,
                 compute_gauss_newton,
+                sample_weight,
             )
 
         return loss, outputs, attempts, stop_training

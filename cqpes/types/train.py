@@ -131,7 +131,10 @@ class TrainConfig:
             d = json.load(f)
 
         lm_raw = d.get("lm")
-        rnc_raw = d.get("rnc-lm")
+        # workspaces written by `backup_artifacts` use the dataclass field
+        # name ("rnc_lm"); hand-written configs follow the documented
+        # "rnc-lm" spelling.  Accept both.
+        rnc_raw = d.get("rnc-lm", d.get("rnc_lm"))
         # empty dicts carry no information: treat them as absent so
         # placeholder keys never trigger the mutual-exclusion error
         if isinstance(lm_raw, dict) and not lm_raw:

@@ -82,7 +82,9 @@ class ModelWrapper(keras.Model):
                 'Trainer is not initialized. Please compile the model first.'
             )
 
-        loss, y_pred, attempts, stop_training = self.trainer.train_step(x, y)
+        loss, y_pred, attempts, stop_training = self.trainer.train_step(
+            x, y, sample_weight
+        )
 
         logs = {
             'damping_factor': self.trainer.damping_factor.numpy().item(),
