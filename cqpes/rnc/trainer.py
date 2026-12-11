@@ -50,7 +50,7 @@ import numpy as np
 
 from . import driver as D
 from . import functional as F
-from .config import CAP_INDEX_NOTE
+from .config import CAP_INDEX_NOTE, gates_anything
 from . import geometry as GEOM
 from .controller import Controller
 from .spec import ParamSpec, Params
@@ -381,9 +381,11 @@ class Trainer:
                     "`order` entries."
                 )
 
-        if self.cfg.alpha_n is not None and any(
-            float(c) > 0.0 for c in self.cfg.alpha_n
-        ):
+        # `gates_anything` is the same predicate `RNCConfig.__post_init__` uses
+        # to switch `jit` off; sharing it keeps "the config left jit on" and
+        # "the trainer accepts it" consistent (two copies let a config parse
+        # cleanly and then raise on the very first epoch).
+        if gates_anything(self.cfg.alpha_n, self.cfg.order):
             raise ValueError(
                 "cfg.jit=True does not support per-order norm caps (alpha_n): "
                 "the gating bookkeeping is Python-level.  Set jit=False (a "

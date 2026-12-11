@@ -288,6 +288,39 @@ class ParsingTest(unittest.TestCase):
         self.assertTrue(cfg.jit)
         self.assertEqual(len(caught), 0)
 
+    def test_a_parsed_config_is_always_trainable(self):
+        """F1: the config's `jit` fallback and `_ensure_jit` share one predicate.
+
+        Both cases below parsed cleanly (no warning, `jit` left on) and then
+        raised on the first epoch: the config only counts caps for orders
+        ``n >= 2``, the trainer counted every positive entry.  Any config that
+        parses must be trainable -- that is the property, not the internals.
+        """
+        import numpy as np
+
+        from cqpes.rnc.spec import ParamSpec
+        from cqpes.rnc.trainer import Trainer
+
+        rng = np.random.default_rng(0)
+        spec = ParamSpec(widths=(2, 8, 1))
+        x = rng.normal(size=(200, 2))
+        y = np.sin(2.0 * x[:, :1])
+
+        for kwargs in (
+            {"rnc_order": 1, "alpha_gn": 0.75},  # 1: no c_2 to cap
+            {"rnc_order": 3, "alpha_gn": (0.5, 0.0, 0.0)},  # placeholder only
+            {"rnc_order": 2, "alpha_gn": (0.0, 0.5)},  # real gating
+            {"rnc_order": 3, "alpha_gn": (0.0, 0.0, 0.0)},  # explicitly none
+            {"rnc_order": 4, "alpha_gn": (0.0, 0.0, 0.5, 0.0)},
+        ):
+            with self.subTest(kwargs=kwargs):
+                cfg = RNCConfig(**kwargs)
+                trainer = Trainer(spec, x, y, cfg=cfg.to_minimize())
+                state, logs = trainer.fit(trainer.initial_state(), epochs=1)
+
+                self.assertEqual(len(logs), 1)
+                self.assertTrue(np.all(np.isfinite(np.asarray(state.flat))))
+
     def test_non_numeric_caps_are_rejected_clearly(self):
         """E6: numpy scalars work, str/bool/garbage get a readable error."""
         import numpy as np

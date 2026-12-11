@@ -35,13 +35,21 @@ from __future__ import annotations
 import numbers
 import warnings
 from dataclasses import asdict, dataclass, fields
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .controller import ControllerConfig
     from .driver import MinimizeConfig
 
-__all__ = ["RNCConfig", "ALIASES", "REMOVED", "UNSUPPORTED"]
+__all__ = [
+    "RNCConfig",
+    "ALIASES",
+    "REMOVED",
+    "UNSUPPORTED",
+    "CAP_INDEX_NOTE",
+    "gates_anything",
+    "normalise_caps",
+]
 
 #: legacy name -> canonical name (accepted with a DeprecationWarning)
 ALIASES: Dict[str, str] = {
@@ -155,6 +163,25 @@ def normalise_caps(caps: Any, order: int) -> Optional[Tuple[float, ...]]:
         return (table + (0.0,) * order)[:order]
 
     return table
+
+
+def gates_anything(caps: Optional[Sequence[float]], order: int) -> bool:
+    """Whether a cap table can gate *anything* at this order.
+
+    Only orders ``n >= 2`` are capped (``caps[n-1]``), so the index-0
+    placeholder never counts and a table at ``order == 1`` is inert whatever it
+    contains.  This is the single predicate shared by the two places that must
+    agree: :meth:`RNCConfig.__post_init__` (which switches ``jit`` off) and
+    ``Trainer._ensure_jit`` (which refuses a gated table).  Keeping two copies
+    of it is what produced a config that parsed cleanly and then raised on the
+    first epoch.
+    """
+    if caps is None or int(order) < 2:
+        return False
+
+    entries = tuple(caps)
+
+    return any(float(c) > 0.0 for c in entries[1:])
 
 
 @dataclass(frozen=True)
@@ -301,14 +328,9 @@ class RNCConfig:
         # unusable.  The jitted epoch cannot do the per-order gating bookkeeping
         # and Woodbury needs `D = I`, so it silently steps aside instead of
         # raising on the first epoch (after the workspace was already created).
-        # only orders n >= 2 can be gated, i.e. entries 1.. of the table: a
-        # positive placeholder (index 0) means nothing, and at rnc_order = 1
-        # there is no c_2 to cap at all
-        caps_gate = (
-            caps is not None
-            and self.rnc_order >= 2
-            and any(c > 0.0 for c in caps[1:])
-        )
+        # `gates_anything` is shared with `Trainer._ensure_jit`: two copies of
+        # this predicate let `jit` stay on for tables the trainer then refused.
+        caps_gate = gates_anything(caps, self.rnc_order)
 
         if self.jit and (caps_gate or self.fletcher):
             reason = (
