@@ -90,7 +90,7 @@ def main() -> None:
     # 2. train
     train_parser = subparsers.add_parser(
         "train",
-        help="Train PIP-NN model via Keras & TensorFlow",
+        help="Train PIP-NN model (classic LM/keras or the JAX RNC engine)",
     )
 
     train_parser.add_argument(

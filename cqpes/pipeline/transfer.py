@@ -15,7 +15,7 @@ Design notes
   was trained on, and the output scaling must stay in sync with the weights.
 * Only trailing :class:`tf.keras.layers.Dense` layers are unfrozen.
 * The optimizer must be given explicitly in ``transfer.json`` (either an
-  ``lm`` or an ``rnc-lm`` block); the parent ``train.json`` settings are not
+  ``lm`` block); the parent ``train.json`` settings are not
   inherited, because an LM configuration tuned for the full network is not a
   valid optimizer for a linear head on frozen, strongly collinear features.
 * Optional per-sample energy weights are provided by a pluggable
@@ -31,7 +31,6 @@ import glob
 import json
 import os
 import shutil
-import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -41,7 +40,6 @@ from cqpes.types.train import (
     FitConfig,
     LMConfig,
     NetworkConfig,
-    RNCLMConfig,
     TrainConfig,
     _filter_kwargs,
 )
@@ -121,7 +119,6 @@ class _ParentModel:
         alpha: float,
         ref_energy: float,
         lm: Optional[LMConfig],
-        rnc_lm: Optional[RNCLMConfig],
         basis: Optional[str],
         train_json: Optional[Dict[str, Any]],
     ) -> None:
@@ -134,7 +131,6 @@ class _ParentModel:
         self.alpha = alpha
         self.ref_energy = ref_energy
         self.lm = lm
-        self.rnc_lm = rnc_lm
         self.basis = basis
         self.train_json = train_json
 
@@ -255,17 +251,13 @@ def _load_parent_model(
     # run_transfer() no longer inherits them: the TL optimizer must be given
     # explicitly in transfer.json (see the #6 block below).
     lm: Optional[LMConfig] = None
-    rnc_lm: Optional[RNCLMConfig] = None
     if train_json:
         lm_raw = train_json.get("lm")
-        # existing workspaces store the dataclass name "rnc_lm" while the
-        # documented config key is "rnc-lm"; accept both.
-        rnc_raw = train_json.get("rnc-lm", train_json.get("rnc_lm"))
 
+        # The parent's `rnc-lm` block is deliberately not parsed: that schema
+        # belongs to the new engine and must not leak into this pipeline.
         if isinstance(lm_raw, dict) and lm_raw:
             lm = LMConfig(**_filter_kwargs(LMConfig, lm_raw))
-        if isinstance(rnc_raw, dict) and rnc_raw:
-            rnc_lm = RNCLMConfig(**_filter_kwargs(RNCLMConfig, rnc_raw))
 
     return _ParentModel(
         path=parent,
@@ -277,7 +269,6 @@ def _load_parent_model(
         alpha=alpha,
         ref_energy=ref_energy,
         lm=lm,
-        rnc_lm=rnc_lm,
         basis=basis,
         train_json=train_json,
     )
@@ -294,13 +285,12 @@ def _load_weights_from_ckpt(
     net: Any,
     parent: str,
 ) -> str:
-    from cqpes import lm
     from cqpes.utils.train import find_best_checkpoint
+    from cqpes.utils.weights import load_weights_into
 
     ckpt_path, _ = find_best_checkpoint(parent)
-    wrapper = lm.model.ModelWrapper(net)
-    wrapper.build(input_shape=(None, net.input_shape[-1]))
-    wrapper.load_weights(ckpt_path)
+    load_weights_into(net, ckpt_path, input_shape=(None, net.input_shape[-1]))
+
     return ckpt_path
 
 
@@ -520,50 +510,6 @@ def _dense_layers(net: Any) -> List[Any]:
     return [layer for layer in net.layers if len(layer.get_weights()) > 0]
 
 
-#: ``DampingAlgorithm.min_value`` (cqpes/lm/damping.py) is a hard-coded 1e-10
-#: that no configuration exposes.  ``lambda_floor = max(min_value,
-#: lambda_min)`` therefore silently discards any smaller ``lambda_min``.
-_LM_DAMPING_MIN_VALUE = 1.0e-10
-
-#: Smallest eigenvalue of ``D^T D`` seen for a linear head on the frozen
-#: penultimate features of a 44-PIP CQPES network (~5e-6, condition ~4e8).
-#: A damping floor far below this value does not regularize anything.
-_TL_HEAD_SMALLEST_EIGENVALUE = 5.0e-6
-
-
-def _warn_inert_lambda_min(
-    lm_cfg: Any,
-    unfreeze_last: int,
-) -> None:
-    """Warn when the configured damping floor cannot regularize the TL head."""
-    lam = getattr(lm_cfg, "lambda_min", None)
-    if lam is None:
-        return  # classic tf_levenberg_marquardt engine: no damping floor
-
-    lam = float(lam)
-    if lam <= _LM_DAMPING_MIN_VALUE:
-        warnings.warn(
-            f"lambda_min={lam:g} is at or below the LM engine's internal "
-            f"min_value={_LM_DAMPING_MIN_VALUE:g} (cqpes/lm/damping.py), so "
-            "the damping floor is disabled: lambda_floor = max(min_value, "
-            "lambda_min) discards the configured value.  The transfer fit is "
-            "then an unregularized least squares on strongly collinear "
-            "frozen features, which inflates the variance outside the "
-            "high-level data.  Use lambda_min ~ 1e-2 unless the held-out "
-            "error says otherwise.",
-            stacklevel=2,
-        )
-    elif unfreeze_last == 1 and lam < _TL_HEAD_SMALLEST_EIGENVALUE:
-        warnings.warn(
-            f"lambda_min={lam:g} is below the collinearity scale of the "
-            f"frozen features (smallest eigenvalue of D^T D ~ "
-            f"{_TL_HEAD_SMALLEST_EIGENVALUE:g}), so the damping floor will "
-            "barely regularize a linear head.  Consider lambda_min ~ 1e-2 "
-            "and compare held-out errors.",
-            stacklevel=2,
-        )
-
-
 def _freeze_except_last(net: Any, unfreeze_last: int) -> List[str]:
     dense_layers = _dense_layers(net)
     if unfreeze_last > len(dense_layers):
@@ -667,6 +613,173 @@ def _ecef_metrics(
 # --------------------------------------------------------------------------- #
 # main entry point
 # --------------------------------------------------------------------------- #
+def _freeze_mask(spec, unfreeze_last: int) -> "np.ndarray":
+    """Boolean flat mask that freezes every layer but the last ``unfreeze_last``.
+
+    Mirrors the classic path's ``layer.trainable = False``: the RNC engine then
+    solves the LM system in the free subspace (see ``Trainer(freeze=...)``).
+    """
+    n_layers = spec.n_layers
+    first_free = max(n_layers - int(unfreeze_last), 0)
+    mask = np.ones(spec.n_params, dtype=bool)
+    slices = spec.flat_slices()
+
+    for i in range(n_layers):
+        if i >= first_free:
+            mask[slices[f"W{i}"]] = False
+            mask[slices[f"b{i}"]] = False
+
+    return mask
+
+
+def _run_transfer_rnc(
+    config: TransferConfig,
+    opts: Any,
+    parent: Any,
+    dataset: Any,
+    net: Any,
+    X: np.ndarray,
+    y: np.ndarray,
+    V: np.ndarray,
+    weights: np.ndarray,
+    trainable_layers: List[str],
+    n_trainable: int,
+    before: Dict[str, float],
+    has_forces: bool,
+    weighting: Optional[str],
+) -> None:
+    """Transfer learning with the JAX RNC engine (``"rnc-lm"`` block)."""
+    if has_forces:
+        raise NotImplementedError(
+            "The RNC-LM engine does not support force-aided transfer learning "
+            "yet (force head is backlog).  Use the 'lm' engine for force data."
+        )
+
+    from cqpes.rnc import functional as F
+    from cqpes.rnc import io as IO
+    from cqpes.rnc.spec import ParamSpec
+    from cqpes.rnc.trainer import TrainingSession
+
+    spec = ParamSpec.from_network_config(parent.network, input_dim=X.shape[1])
+
+    # parent weights (already loaded into the keras net by `_load_parent_weights`)
+    params = IO.from_keras_weights(net.get_weights(), spec)
+    freeze = _freeze_mask(spec, opts.unfreeze_last)
+
+    print(
+        f"  [{'ENGINE':^10}] cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
+        f"accept={config.rnc_lm.accept})"
+    )
+
+    workspace = ExperimentWorkspace.create(config.workdir)
+    print(f"  [{'WORKDIR':^10}] {workspace.path}")
+
+    data_out = os.path.join(workspace.path, "transfer_data")
+    dataset.to_dir(data_out)
+
+    if parent.basis is not None and os.path.exists(parent.basis):
+        shutil.copy2(parent.basis, os.path.join(data_out, os.path.basename(parent.basis)))
+
+    child_train_config = TrainConfig(
+        data=data_out,
+        workdir=workspace.path,
+        network=parent.network,
+        fit=config.fit,
+        lm=None,
+        rnc_lm=config.rnc_lm,
+        split=config.split,
+    )
+    workspace.backup_artifacts(data_out, child_train_config, weighting=weighting)
+
+    split = _split_indices(dataset.n_samples, config.split)
+    s_v = (float(dataset.V_max) - float(dataset.V_min)) / 2.0
+
+    session = TrainingSession(
+        spec,
+        X,
+        y,
+        train_idx=split["train"],
+        valid_idx=split["valid"],
+        test_idx=split["test"],
+        sample_weight=weights,
+        cfg=config.rnc_lm.to_minimize(),
+        workdir=workspace.path,
+        epochs=config.fit.epoch,
+        patience=config.fit.patience,
+        e_unit=s_v * 1e3,
+        train_config=child_train_config,
+        freeze=freeze,
+    )
+    result = session.run(params={k: np.asarray(v) for k, v in params.items()})
+
+    # physical errors after TL
+    final_params = spec.from_flat(result.state.flat)
+    pred_scaled = np.asarray(F.predict(final_params, spec, X)).reshape(-1)
+    V_tl = float(dataset.V_min) + (pred_scaled + 1.0) * (
+        float(dataset.V_max) - float(dataset.V_min)
+    ) / 2.0
+    after = _ecef_metrics(V, V_tl, weights)
+
+    info = {
+        "parent": parent.path,
+        "data": config.data,
+        "unfreeze_last": opts.unfreeze_last,
+        "lm_engine": "rnc-lm",
+        "lm_engine_label": (
+            f"cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
+            f"accept={config.rnc_lm.accept}, solve={session.trainer.solve_kind})"
+        ),
+        "weighting": (
+            os.path.abspath(weighting) if weighting is not None else "uniform"
+        ),
+        "weighting_semantics": {
+            "mode": "objective",
+            "monitor": "val_wmse = sum(w * e^2) / sum(w)",
+            "reported_wrmse": "sqrt(sum(w * e^2) / sum(w))",
+            "note": "weights enter the fitted residual (sqrt(w) * (y - pred))",
+        },
+        "init_from": opts.init_from,
+        "n_points": int(dataset.n_samples),
+        "n_trainable_parameters": int((~freeze).sum()),
+        "n_frozen_parameters": int(freeze.sum()),
+        "scaling": {
+            "p_min": np.asarray(dataset.p_min).tolist(),
+            "p_max": np.asarray(dataset.p_max).tolist(),
+            "V_min": float(dataset.V_min),
+            "V_max": float(dataset.V_max),
+            "ref_energy": float(dataset.ref_energy),
+            "alpha": float(dataset.alpha),
+        },
+        "before": before,
+        "after": after,
+        "fit": {
+            "lr": config.fit.lr,
+            "epoch": config.fit.epoch,
+            "batch_size": config.fit.batch_size,
+        },
+        "split": list(config.split),
+        "trainable_layers": trainable_layers,
+        "stopped": result.stopped,
+        "epochs_run": len(result.logs),
+        "best_epoch": result.best_epoch,
+        "checkpoints": [os.path.relpath(p, workspace.path) for p in result.checkpoints],
+    }
+
+    with open(os.path.join(workspace.path, "transfer_info.json"), "w") as f:
+        json.dump(info, f, indent=4)
+
+    print("-" * 80)
+    print(
+        f"  [{'RESULT':^10}] after TL: "
+        f"MAE={after['mae_eV'] * 1e3:.4f} meV, "
+        f"RMSE={after['rmse_eV'] * 1e3:.4f} meV, "
+        f"wRMSE={after['wrmse_eV'] * 1e3:.4f} meV, "
+        f"max={after['max_eV'] * 1e3:.4f} meV"
+    )
+    print(f"  [{'SAVED':^10}] {workspace.path}")
+    print(f"  [{'NEXT':^10}] cqpes export -t jaxpip {workspace.path}")
+
+
 def run_transfer(
     config: TransferConfig,
     weighting: Optional[str] = None,
@@ -883,6 +996,30 @@ def run_transfer(
     model.build((None, fit_x.shape[1]))
 
     # ------------------------------------------------------------------ #
+    # 5.5 engine routing: `rnc-lm` runs the JAX engine (TensorFlow is only
+    # used above, to load the parent weights), `lm` keeps the classic path.
+    # ------------------------------------------------------------------ #
+    if config.rnc_lm is not None:
+        _run_transfer_rnc(
+            config=config,
+            opts=opts,
+            parent=parent,
+            dataset=dataset,
+            net=net,
+            X=X,
+            y=y,
+            V=V,
+            weights=weights,
+            trainable_layers=trainable_layers,
+            n_trainable=n_trainable,
+            before=before,
+            has_forces=has_forces,
+            weighting=weighting,
+        )
+
+        return
+
+    # ------------------------------------------------------------------ #
     # 6. LM engine (must be given explicitly)
     #
     # The parent's training settings are deliberately NOT inherited: the LM
@@ -893,75 +1030,25 @@ def run_transfer(
     # warnings below), and silently reusing it removes the only variance
     # control the TL fit has.
     # ------------------------------------------------------------------ #
-    if config.rnc_lm is not None:
-        lm_cfg = config.rnc_lm
-        engine_is_rnc = True
-    elif config.lm is not None:
-        lm_cfg = config.lm
-        engine_is_rnc = False
-    else:
-        raise ValueError(
-            "transfer.json must specify the LM engine explicitly: add either a "
-            '"rnc-lm" or an "lm" block (the parent train.json settings are no '
-            "longer inherited).  For a linear head on frozen features start "
-            "from:\n"
-            '  "rnc-lm": {"adaptive_scaling": false, "fletcher": false, '
-            '"solve_method": "solve", "jacobian_max_num_rows": 500, '
-            '"step_control": "trust_ratio", "rnc_order": 2, "eta_acc": 0.1, '
-            '"max_t_retries": 3, "fd_h_rel": 1e-05, "alpha_ga": 0.75, '
-            '"lambda_min": 0.01}\n'
-            "lambda_min is the damping floor, not a weight decay: it only acts "
-            "when it exceeds the collinearity scale of the frozen features.  "
-            "For a 33-65 parameter head, 1e-2 is a good starting point; values "
-            "<= 1e-10 are overridden by the engine's internal min_value and "
-            "leave the least-squares fit unregularized."
-        )
+    lm_cfg = config.lm
 
-    engine_source = "config"
-    _warn_inert_lambda_min(lm_cfg, opts.unfreeze_last)
+    if lm_cfg is None:  # pragma: no cover - TrainConfig validation guarantees one
+        raise ValueError("the classic branch needs an 'lm' block")
 
-    # Route `lm` to the upstream classic engine (exactly like `cqpes train`)
-    # and `rnc-lm` to the vendored fork with trust-ratio/geodesic updates.
-    if engine_is_rnc:
-        from cqpes import lm as lm_module
-    else:
-        import tf_levenberg_marquardt as lm_module
+    # classic LM only (same package as `cqpes train`)
+    import tf_levenberg_marquardt as lm_module
 
-    if engine_is_rnc:
-        compile_kwargs = dict(
-            damping_algorithm=lm_module.damping.DampingAlgorithm(
-                adaptive_scaling=lm_cfg.adaptive_scaling,
-                fletcher=lm_cfg.fletcher,
-            ),
-            solve_method=lm_cfg.solve_method,
-            jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
-            step_control=lm_cfg.step_control,
-            eta_acc=lm_cfg.eta_acc,
-            max_t_retries=lm_cfg.max_t_retries,
-            rnc_order=lm_cfg.rnc_order,
-            fd_h_rel=lm_cfg.fd_h_rel,
-            alpha_ga=lm_cfg.alpha_ga,
-            lambda_min=lm_cfg.lambda_min,
-        )
-        engine_label = (
-            f"cqpes.lm RNC-LM ({lm_cfg.step_control}, "
-            f"rnc_order={lm_cfg.rnc_order})"
-        )
-    else:
-        compile_kwargs = dict(
-            damping_algorithm=lm_module.damping.DampingAlgorithm(
-                adaptive_scaling=lm_cfg.adaptive_scaling,
-                fletcher=lm_cfg.fletcher,
-            ),
-            solve_method=lm_cfg.solve_method,
-            jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
-        )
-        engine_label = "tf_levenberg_marquardt classic LM"
-
-    print(
-        f"  [{'ENGINE':^10}] {engine_label} "
-        f"({engine_source} settings, lambda_min={lm_cfg.lambda_min:g})"
+    compile_kwargs = dict(
+        damping_algorithm=lm_module.damping.DampingAlgorithm(
+            adaptive_scaling=lm_cfg.adaptive_scaling,
+            fletcher=lm_cfg.fletcher,
+        ),
+        solve_method=lm_cfg.solve_method,
+        jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
     )
+    engine_label = "tf_levenberg_marquardt classic LM"
+
+    print(f"  [{'ENGINE':^10}] {engine_label} (settings from transfer.json)")
 
     # child workspace (created before training so logs land there)
     workspace = ExperimentWorkspace.create(config.workdir)
@@ -979,8 +1066,7 @@ def run_transfer(
         workdir=workspace.path,
         network=parent.network,
         fit=config.fit,
-        lm=None if engine_is_rnc else lm_cfg,
-        rnc_lm=lm_cfg if engine_is_rnc else None,
+        lm=lm_cfg,
         split=config.split,
     )
     workspace.backup_artifacts(data_out, child_train_config, weighting=weighting)
@@ -1002,20 +1088,11 @@ def run_transfer(
     # it explicitly.
     n_residuals = int(fit_y.shape[1] * len(subset_idx_map["train"]))
     if n_residuals < n_trainable:
-        if engine_is_rnc:
-            # The vendored trust-ratio step assumes an overdetermined system.
-            print(
-                f"  [{'WARN':^10}] underdetermined problem: "
-                f"{n_residuals} residuals < {n_trainable} parameters. "
-                "Using the classic LM step (step_control='classic')."
-            )
-            compile_kwargs["step_control"] = "classic"
-        else:
-            print(
-                f"  [{'INFO':^10}] underdetermined problem: "
-                f"{n_residuals} residuals < {n_trainable} parameters; "
-                "the classic LM engine handles this natively."
-            )
+        print(
+            f"  [{'INFO':^10}] underdetermined problem: "
+            f"{n_residuals} residuals < {n_trainable} parameters; "
+            "the classic LM engine handles this natively."
+        )
 
     wrapper = lm_module.model.ModelWrapper(model)
 
@@ -1104,7 +1181,7 @@ def run_transfer(
         "parent": parent.path,
         "data": config.data,
         "unfreeze_last": opts.unfreeze_last,
-        "lm_engine": "rnc-lm" if engine_is_rnc else "lm",
+        "lm_engine": "lm",
         "lm_engine_label": engine_label,
         "weighting": (
             os.path.abspath(weighting) if weighting is not None else "uniform"

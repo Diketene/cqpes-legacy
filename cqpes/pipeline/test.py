@@ -38,7 +38,6 @@ def run_test(
     # lazy import (must run after _setup_tensorflow so tf.keras resolves
     # to tf_keras; otherwise PIPNNForceModel becomes a Keras-3 model and
     # the checkpoint loader silently skips it)
-    from cqpes import lm  # vendored tf_levenberg_marquardt fork
 
     from cqpes.utils.model import PIPNNForceModel, build_network
 
@@ -47,11 +46,13 @@ def run_test(
     eval_dir = workspace.get_subpath("eval")
 
     # 2. load metadata
+    # workspace snapshot: tolerate fields the current engine dropped
     train_config = TrainConfig.from_json(
         os.path.join(
             workspace.path,
             "train.json",
-        )
+        ),
+        strict_rnc=False,
     )
 
     phys_dict = {
@@ -123,11 +124,16 @@ def run_test(
     else:
         eval_model = model
 
-    # NOTE: the wrapper must mirror the training-time nesting so the
-    # checkpoint variables match by name (strict load)
-    model_wrapper = lm.model.ModelWrapper(eval_model)  # type: ignore
-    model_wrapper.build(input_shape=(1, packed.shape[1] if has_forces else input_dim))
-    model_wrapper.load_weights(best_ckpt_path)
+    # NOTE: the wrapper must mirror the training-time nesting (``model/``) so
+    # the checkpoint variables match by name (strict load); see
+    # cqpes.utils.weights.
+    from cqpes.utils.weights import load_weights_into
+
+    model_wrapper = load_weights_into(
+        eval_model,
+        best_ckpt_path,
+        input_shape=(1, packed.shape[1] if has_forces else input_dim),
+    )
 
     if has_forces:
         out = eval_model(packed, training=False).numpy()

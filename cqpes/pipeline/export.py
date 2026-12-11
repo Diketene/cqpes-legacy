@@ -256,7 +256,6 @@ def run_export(
 
     _setup_tensorflow()
 
-    from cqpes import lm  # vendored tf_levenberg_marquardt fork
 
     from cqpes.utils.model import PIPNNForceModel, build_network
 
@@ -265,7 +264,8 @@ def run_export(
     config_path = os.path.join(workspace.path, "train.json")
 
     # 2. load train config
-    train_config = TrainConfig.from_json(config_path)
+    # workspace snapshot: tolerate fields the current engine dropped
+    train_config = TrainConfig.from_json(config_path, strict_rnc=False)
 
     # find jaxpip basis
     if export_type == "jaxpip":
@@ -320,15 +320,17 @@ def run_export(
     else:
         eval_model = model
 
-    model_wrapper = lm.model.ModelWrapper(eval_model)  # type: ignore
-    model_wrapper.build(
+    from cqpes.utils.weights import load_weights_into
+
+    model_wrapper = load_weights_into(
+        eval_model,
+        best_ckpt_path,
         input_shape=(
             (1, input_dim + n_cart * input_dim)
             if eval_model is not model
             else (1, input_dim)
-        )
+        ),
     )
-    model_wrapper.load_weights(best_ckpt_path)
 
     # 6. export
     if export_type == "cpp_header":

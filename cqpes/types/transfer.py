@@ -56,11 +56,12 @@ import warnings
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Literal, Optional
 
+from cqpes.rnc.config import RNCConfig
+
 from .train import (
     FitConfig,
     LMConfig,
     NetworkConfig,
-    RNCLMConfig,
     _filter_kwargs,
 )
 
@@ -107,13 +108,14 @@ class TransferConfig:
 
     transfer: TransferOptions = field(default_factory=TransferOptions)
 
-    # optimizer settings for the TL refit; exactly one of lm / rnc_lm is
-    # required (the parent's engine configuration is never inherited).
+    # optimizer settings for the TL refit: exactly one of `lm` (classic TF) /
+    # `rnc-lm` (the JAX engine, `cqpes.rnc`) is required; the parent's engine
+    # configuration is never inherited.
     fit: FitConfig = field(
         default_factory=lambda: FitConfig(lr=0.5, epoch=1000, batch_size=-1)
     )
     lm: Optional[LMConfig] = None
-    rnc_lm: Optional[RNCLMConfig] = None
+    rnc_lm: Optional[RNCConfig] = None
 
     split: List[float] = field(default_factory=lambda: [0.9, 0.05, 0.05])
 
@@ -151,19 +153,13 @@ class TransferConfig:
         if self.transfer.unfreeze_last <= 0:
             raise ValueError("transfer.unfreeze_last must be a positive integer.")
 
-        if self.lm is not None and self.rnc_lm is not None:
+        if (self.lm is None) == (self.rnc_lm is None):
             raise ValueError(
-                'Config cannot specify both "lm" and "rnc-lm": '
-                "the two LM engines are mutually exclusive. Pick one."
-            )
-
-        if self.lm is None and self.rnc_lm is None:
-            raise ValueError(
-                'transfer.json must contain an "rnc-lm" or an "lm" block.  '
-                "The parent train.json optimizer settings are not inherited: "
-                "a full-network configuration does not regularize a small "
-                "linear head on frozen (collinear) features.  Use "
-                'lambda_min ~ 1e-2 for the default 33-65 parameter head.'
+                "transfer.json must contain exactly one of 'lm' (classic "
+                "TensorFlow LM) or 'rnc-lm' (the JAX RNC engine).  The parent "
+                "train.json optimizer settings are not inherited: a "
+                "full-network configuration does not regularize a small linear "
+                "head on frozen (collinear) features."
             )
 
     @classmethod
@@ -178,26 +174,21 @@ class TransferConfig:
             d: Dict[str, Any] = json.load(f)
 
         lm_raw = d.get("lm")
-        # Accept both the documented "rnc-lm" spelling and the dataclass
-        # field name "rnc_lm" written by ExperimentWorkspace.backup_artifacts.
-        rnc_raw = d.get("rnc-lm", d.get("rnc_lm"))
 
         if isinstance(lm_raw, dict) and not lm_raw:
             lm_raw = None
 
+        # `rnc-lm` is parsed with the *new* engine's schema and routed to
+        # `cqpes.rnc`; nothing RNC-related ever reaches the classic TF path.
+        rnc_raw = d.get("rnc-lm", d.get("rnc_lm"))
+
         if isinstance(rnc_raw, dict) and not rnc_raw:
             rnc_raw = None
 
-        if lm_raw is not None and rnc_raw is not None:
-            raise ValueError(
-                'Config cannot specify both "lm" and "rnc-lm": '
-                "the two LM engines are mutually exclusive. Pick one."
-            )
-
         lm = LMConfig(**_filter_kwargs(LMConfig, lm_raw)) if lm_raw else None
         rnc_lm = (
-            RNCLMConfig(**_filter_kwargs(RNCLMConfig, rnc_raw))
-            if rnc_raw
+            RNCConfig.from_dict(rnc_raw, strict=True)
+            if rnc_raw is not None
             else None
         )
 

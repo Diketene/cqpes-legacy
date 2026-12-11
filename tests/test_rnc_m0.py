@@ -302,7 +302,7 @@ class CheckpointBridgeTest(unittest.TestCase):
         """An old ``ModelWrapper`` checkpoint (written by v2.4/v2.5) loads."""
         import tempfile
 
-        from cqpes.lm.model import ModelWrapper
+        from cqpes.utils.weights import wrap_model
 
         spec = _spec()
         params = _params(spec)
@@ -312,7 +312,7 @@ class CheckpointBridgeTest(unittest.TestCase):
 
             legacy_model = IO.checkpoint_shell(spec).model
             legacy_model.set_weights(IO.to_keras_weights(params, spec))
-            wrapper = ModelWrapper(legacy_model)
+            wrapper = wrap_model(legacy_model)
             wrapper.build((None, spec.input_dim))
             wrapper.save_weights(path)
 
@@ -327,7 +327,7 @@ class CheckpointBridgeTest(unittest.TestCase):
         """The reverse direction: our writer stays consumable by ``export``/``test``."""
         import tempfile
 
-        from cqpes.lm.model import ModelWrapper
+        from cqpes.utils.weights import load_weights_into
 
         spec = _spec()
         params = _params(spec)
@@ -337,9 +337,7 @@ class CheckpointBridgeTest(unittest.TestCase):
             IO.save_keras_checkpoint(params, spec, path)
 
             inner = IO.checkpoint_shell(spec).model
-            wrapper = ModelWrapper(inner)
-            wrapper.build((None, spec.input_dim))
-            wrapper.load_weights(path)
+            wrapper = load_weights_into(inner, path, (None, spec.input_dim))
 
             weights = wrapper.model.get_weights()
 

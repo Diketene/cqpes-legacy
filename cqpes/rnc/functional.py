@@ -22,7 +22,12 @@ from __future__ import annotations
 from math import factorial
 from typing import List, Optional, Sequence, Tuple
 
-import jax
+from cqpes._env import _setup_jax
+
+# jax_enable_x64 must be set before the first array exists
+_setup_jax()
+
+import jax  # noqa: E402
 import jax.numpy as jnp
 
 from .spec import ACTIVATIONS, ParamSpec, Params

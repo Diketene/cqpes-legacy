@@ -25,12 +25,33 @@ class TransferHelpersExistTest(unittest.TestCase):
             "_load_parent_model",
             "_load_parent_weights",
             "_freeze_except_last",
-            "_warn_inert_lambda_min",
         ):
             self.assertTrue(
                 hasattr(T, name),
                 f"{name} disappeared from cqpes/pipeline/transfer.py",
             )
+
+
+class NoRncLeakTest(unittest.TestCase):
+    """`transfer` must not carry any RNC-LM machinery (config or warnings)."""
+
+    def test_rnc_specific_helpers_are_gone(self):
+        for name in ("_warn_inert_lambda_min",):
+            self.assertFalse(
+                hasattr(T, name),
+                f"{name} belongs to the RNC engine and must not live in transfer",
+            )
+
+    def test_transfer_rnc_field_uses_the_new_schema(self):
+        """`rnc-lm` is allowed again, but only as `cqpes.rnc.config.RNCConfig`."""
+        import dataclasses
+
+        from cqpes.types.transfer import TransferConfig
+
+        fields = {f.name: f for f in dataclasses.fields(TransferConfig)}
+
+        self.assertIn("rnc_lm", fields)
+        self.assertIn("RNCConfig", str(fields["rnc_lm"].type))  # new engine schema
 
 
 class SplitIndicesTest(unittest.TestCase):

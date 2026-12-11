@@ -18,11 +18,11 @@ whole engine) must stay importable in a pure-JAX environment.
 
 from __future__ import annotations
 
-import os
 from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..utils.weights import keras2, load_weights_into, save_weights, wrap_model
 from .spec import ParamSpec, Params
 
 __all__ = [
@@ -102,16 +102,20 @@ def to_equinox_weights(
 # Keras checkpoint I/O (lazy TF)
 # --------------------------------------------------------------------------- #
 def _build_keras_model(spec: ParamSpec) -> Any:
-    import tensorflow as tf
+    keras = keras2()
 
-    model = tf.keras.Sequential()
-    model.add(tf.keras.Input(shape=(spec.input_dim,)))
+    # Note the explicit ``dtype``: without it Keras falls back to the global
+    # ``floatx`` (float32 unless ``_env._setup_tensorflow`` ran), and every
+    # checkpoint round-trip would silently lose ~1e-8 relative precision.
+    model = keras.Sequential()
+    model.add(keras.Input(shape=(spec.input_dim,), dtype=spec.dtype))
 
     for i in range(spec.n_layers):
         model.add(
-            tf.keras.layers.Dense(
+            keras.layers.Dense(
                 units=spec.widths[i + 1],
                 activation=spec.activation if i < spec.n_layers - 1 else "linear",
+                dtype=spec.dtype,
             )
         )
 
@@ -121,24 +125,12 @@ def _build_keras_model(spec: ParamSpec) -> Any:
 def checkpoint_shell(spec: ParamSpec, model: Optional[Any] = None) -> Any:
     """A ``keras.Model`` that reproduces the legacy ``ModelWrapper`` nesting.
 
-    Checkpoints written by ``cqpes train`` (v2.4 and earlier) keep their
-    variables under ``model/...`` because the trainer wrapped the network as
-    ``ModelWrapper(model)``.  ``load_weights`` is name-based, so a bare
-    ``Sequential`` cannot read them; this shell adds exactly that one level.
+    Thin wrapper around :func:`cqpes.utils.weights.wrap_model` (the single owner
+    of the ``model/`` naming and of the Keras-2 question); kept here because the
+    RNC engine's I/O is the main caller.
     """
-    import tensorflow as tf
-
     inner = _build_keras_model(spec) if model is None else model
-
-    class _Shell(tf.keras.Model):
-        def __init__(self, wrapped):
-            super().__init__()
-            self.model = wrapped
-
-        def call(self, inputs, training=None, mask=None):
-            return self.model(inputs, training=training)
-
-    shell = _Shell(inner)
+    shell = wrap_model(inner)
     shell.build((None, spec.input_dim))
 
     return shell
@@ -150,22 +142,13 @@ def save_keras_checkpoint(
     path: str,
 ) -> str:
     """Write ``params`` as a legacy-compatible ``*.weights.h5``."""
-    shell = checkpoint_shell(spec)
-    shell.model.set_weights(to_keras_weights(params, spec))
+    inner = _build_keras_model(spec)
 
-    directory = os.path.dirname(os.path.abspath(path))
-
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-
-    shell.save_weights(path)
-
-    return path
+    return save_weights(inner, path, weights=to_keras_weights(params, spec))
 
 
 def load_keras_checkpoint(path: str, spec: ParamSpec) -> Params:
     """Read a legacy ``*.weights.h5`` (with the ``model/`` nesting) into params."""
-    shell = checkpoint_shell(spec)
-    shell.load_weights(path)
+    shell = load_weights_into(_build_keras_model(spec), path, (None, spec.input_dim))
 
     return from_keras_weights(shell.model.get_weights(), spec)

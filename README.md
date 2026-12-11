@@ -232,41 +232,93 @@ See [`examples/CH4-with-forces`](examples/CH4-with-forces) (DeePMD data) and [`e
 
 #### Optimizer Engines: `lm` vs `rnc-lm`
 
-The `train.json` config selects the LM engine by top-level config key. The two keys are **mutually exclusive** (specifying both raises a `ValueError`); if neither is present, the legacy `lm` defaults are used, so every pre-2.4 config runs exactly as before.
+The `train.json` config selects the engine by top-level key. The two keys are
+**mutually exclusive** (specifying both raises a `ValueError`); if neither is
+present the `lm` defaults are used, so old configs keep working.
 
-- `"lm"` -- the upstream [`tf_levenberg_marquardt`](https://github.com/fyusr/tf_levenberg_marquardt) package, unchanged: classic damped LM with retry.
-- `"rnc-lm"` -- the bundled RNC-LM engine (Ref. (6)): trust-ratio step control with curve-length backtracking and ρ-driven damping, second-order geodesic curvature correction, and two safety valves (soft geodesic trust gate `alpha_ga`, damping floor `lambda_min`). Reuses a single Cholesky factorization per direction for all coefficient solves.
+- `"lm"` -- classic damped LM with retry, through the upstream
+  [`tf_levenberg_marquardt`](https://github.com/fyusr/tf_levenberg_marquardt)
+  package (TensorFlow).  Unchanged.
+- `"rnc-lm"` -- the **JAX RNC-LM engine** (`cqpes.rnc`, Ref. (6)): the LM
+  direction is carried along an order-`K` Riemann-normal-coordinate curve
+  `theta(t) = theta + sum_q t^q/q! c_q`, with the Taylor coefficients solved
+  from the geodesic defect recursion using one Cholesky factorization, exact
+  Taylor-mode derivatives (`jax.experimental.jet`) and the weighted residual
+  `sqrt(w) * (y - pred)`.  Curve length `t` and damping `lambda` are controlled
+  separately (paper Sec. 4.4).  Small data sets (parameters > residuals) take
+  the minimum-norm branch (Woodbury factorization of `J Jᵀ`), announced as
+  `solve=augmented` in the `[ENGINE]` line.
 
-The selected engine is declared at the top of the training log (`[ENGINE] tf_levenberg_marquardt` or `[ENGINE] cqpes.lm`).
+The engine is announced in the training log (`[ENGINE] tf_levenberg_marquardt`
+or `[ENGINE] cqpes.rnc`).  The config **schema is engine specific** -- RNC
+fields are never read by the `lm` engine, and vice versa.  The two engines live
+in different stacks: `cqpes.rnc` is JAX-only (TensorFlow is touched only to
+serialize the checkpoint), `lm` is the classic TensorFlow path.  The old
+vendored TF fork of RNC-LM (v2.4/v2.5 `cqpes.lm`) has been **removed** in 3.0;
+its checkpoints still load, because both engines write the same
+`model/layers/...` HDF5 layout (`cqpes.utils.weights`).
 
-Example `rnc-lm` section (validated production defaults; fields not listed take these values):
+Example `rnc-lm` section (defaults shown; any field may be omitted):
 
 ```json
 {
     "network": { "layers": [32, 64], "activation": "tanh" },
     "fit":     { "lr": 0.5, "epoch": 1000, "batch_size": -1 },
     "rnc-lm": {
+        "rnc_order": 2,
+        "accept": "strict",
+        "eta_acc": 0.1,
+        "beta_min": 0.3,
+        "beta_max": 0.5,
+        "max_t_retries": 3,
+        "inc_factor": 2.0,
+        "dec_factor": 3.0,
+        "lam0": 1e-3,
+        "lambda_floor": 1e-8,
+        "lambda_hard_min": 1e-10,
+        "lambda_max": 1e10,
         "adaptive_scaling": true,
         "fletcher": false,
-        "solve_method": "solve",
-        "jacobian_max_num_rows": 1000,
-        "step_control": "trust_ratio",
-        "eta_acc": 0.1,
-        "max_t_retries": 3,
-        "rnc_order": 2,
-        "fd_h_rel": 1e-5,
-        "alpha_ga": 0.75,
-        "lambda_min": 1e-8
+        "gn_scale": null,
+        "gn_chunk": null,
+        "alpha_gn": null
     }
 }
 ```
 
 Field notes:
 
-- `step_control` -- `"trust_ratio"` (default): the accepted LM direction is realized as a curved path θ(t) = θ + t·d1 + t²/2·d2 with curve length t ∈ (0, 1]; on overshoot the length is shortened by quadratic interpolation (three retries at most) before the damping factor is touched. `"classic"` restores the upstream strict-decrease + damping-retry behavior verbatim.
-- `rnc_order` -- `1` = straight-line update; `2` (default) adds the second-order geodesic correction c2 = G⁻¹(−JᵀR2) (R2 estimated by an FP64 central difference, JᵀR2 by one frozen-cotangent VJP; both reuse the same Cholesky factor).
-- `lambda_min` -- floor for the λ/3 damping branch. Response sweep on H + H₂S: 1e-10 overfits (validation detaches, MaxErr spikes), 1e-7 caps the fit depth; **1e-8 is the validated sweet spot** and the default.
-- `alpha_ga` -- soft gate capping ‖d2/2‖ at `alpha_ga·‖d1‖`, guarding null-space overshoot of the curvature term in sparsely sampled directions.
+- `rnc_order` -- truncation order `K` (1..6).  `1` = the plain LM direction
+  realized with the trust-ratio control; `2` adds the geodesic correction
+  `c2 = G^-1 (-J^T R2)` (this is LM-GA); `3,4` add the moving-tangent-space
+  terms.  All orders reuse the same factorization.
+- `accept` -- `"strict"` follows the paper (`rho > eta_acc`); `"any_decrease"`
+  accepts any real loss decrease.
+- `max_t_retries` -- curve-length trials per direction.  When the curve search
+  is exhausted only then is `lambda` raised and the curve rebuilt, so `t` and
+  `lambda` stay separate knobs.
+- `inc_factor` / `dec_factor` -- damping factors (paper Eq. 40: 2 and 3).
+- `lambda_floor` -- floor of the `lambda / dec_factor` branch;
+  `lambda_hard_min` / `lambda_max` are the hard bounds (reaching `lambda_max`
+  stops the fit).
+- `gn_scale` -- multiplier of `J^T J` and the right-hand side: `null` (default)
+  means `1/M`, i.e. the objective `1/2 mean(r^2)`; `1.0` reproduces the paper's
+  `C = 1/2 ||r||^2`.
+- `gn_chunk` -- batch chunk size when accumulating `J^T J` (bounds peak memory;
+  `null` = one pass).
+- `t_guess` -- `"one"` (default, the paper: every new curve is first tried at
+  `t = 1`) or `"quadratic"` (warm start from the objective's Taylor
+  coefficients; fewer wasted curve evaluations for `rnc_order <= 2`, but it
+  under-estimates the length a high-order curve can afford).
+- `alpha_gn` -- optional per-order norm cap `||c_n||/n! <= alpha * ||c_1||`
+  (scalar: every order `n >= 2`; list: indexed by `n`).  Off by default; useful
+  when a nearly singular `G` amplifies high-order coefficients.
+
+Upgrading a pre-3.0 config: `fd_h_rel` is gone (the engine uses exact Taylor
+coefficients) and is a hard error when training; `alpha_ga`,
+`jacobian_max_num_rows` and `lambda_min` are accepted as deprecated aliases
+(`alpha_gn`, `gn_chunk`, `lambda_floor`).  Snapshots written by older versions
+still load for `export`/`test` (those fields are dropped with a warning).
 
 ### Step 4: Transfer Learning (Optional)
 
@@ -303,26 +355,18 @@ Point `transfer.json` at the parent workspace (or at its `export/` directory) an
         "unfreeze_last": 1
     },
     "fit": {"lr": 0.5, "epoch": 1000, "batch_size": -1},
-    "rnc-lm": {
-        "adaptive_scaling": false,
-        "fletcher": false,
-        "solve_method": "solve",
-        "jacobian_max_num_rows": 500,
-        "step_control": "trust_ratio",
-        "rnc_order": 2,
-        "eta_acc": 0.1,
-        "max_t_retries": 3,
-        "fd_h_rel": 1e-05,
-        "alpha_ga": 0.75,
-        "lambda_min": 0.01
-    },
+    "rnc-lm": { "rnc_order": 2, "lam0": 1e-2, "lambda_floor": 1e-2 },
     "split": [0.9, 0.05, 0.05]
 }
 ```
 
-> **The LM block is mandatory.** It is *not* inherited from the parent `train.json`. A configuration tuned for the full network (thousands of parameters, dense well-conditioned Jacobian) does not regularize a 33-65 parameter linear head on frozen features: the penultimate-feature matrix has condition number ~4e8, so an unregularized least squares gives a good in-sample fit and a much worse held-out one.
+> **An engine block is mandatory.** It is *not* inherited from the parent `train.json`. A configuration tuned for the full network (thousands of parameters, dense well-conditioned Jacobian) does not regularize a 33-65 parameter linear head on frozen features: the penultimate-feature matrix has condition number ~4e8, so an unregularized least squares gives a good in-sample fit and a much worse held-out one.
 >
-> `lambda_min` is the **damping floor** of the λ/3 branch, not weight decay. It only regularizes when it exceeds the collinearity scale of the features (smallest eigenvalue of `DᵀD` ≈ 5e-6). Values ≤ 1e-10 are also silently overridden by the engine's internal `min_value = 1e-10`, i.e. the floor is disabled; `cqpes transfer` warns about both cases. For a linear head start from `lambda_min = 1e-2` and check the held-out error.
+> **Either engine works for transfer.** `"lm"` runs the classic TensorFlow LM;
+> `"rnc-lm"` runs the JAX engine with the trunk frozen through a parameter mask
+> (the solve happens in the free subspace, i.e. exactly the last
+> `unfreeze_last` Dense layer(s) are trained). The `[ENGINE]` line announces the
+> choice and `transfer_info.json` records the frozen/trainable counts.
 
 ```bash
 (cqpes-env)$ cqpes transfer transfer.json
@@ -348,7 +392,7 @@ runs/F1_TL_<timestamp>/
     transfer_info.json    # frozen layers, engine, before/after errors
 ```
 
-The engine is the one written in `transfer.json`: `rnc-lm` uses the bundled RNC-LM engine, `lm` uses the upstream `tf_levenberg_marquardt` engine. The `[ENGINE]` log line (which also echoes `lambda_min`) and `transfer_info.json` record the choice. For an underdetermined fit (more trainable parameters than residuals), the RNC trust-ratio step automatically falls back to the classic LM step.
+The engine is always the upstream `tf_levenberg_marquardt` package (classic LM), announced in the `[ENGINE]` log line and recorded in `transfer_info.json`. An underdetermined fit (more trainable parameters than residuals) is handled by the classic engine natively.
 
 The result can be evaluated and exported exactly like a normal model:
 

@@ -1,7 +1,7 @@
 import importlib.util
 import inspect
 import os
-from typing import Callable, Dict, List
+from typing import Any, Callable, Dict, List
 from typing import Optional
 
 import numpy as np
@@ -180,25 +180,95 @@ def _save_indices(
         )
 
 
+def _run_rnc_engine(
+    config: TrainConfig,
+    dataset: CQPESData,
+    fit_x: np.ndarray,
+    fit_y: np.ndarray,
+    weights: np.ndarray,
+    subset_idx_map: Dict[str, np.ndarray],
+    workspace: ExperimentWorkspace,
+    has_forces: bool,
+) -> Any:
+    """Train with the JAX RNC-LM engine (``cqpes.rnc``).
+
+    Kept separate from the classic-LM body so that *no* ``rnc-lm`` field can
+    leak into that path (and none of its fields into this one).  Everything it
+    needs from the data set is already numpy: ``fit_x``/``fit_y`` (packed
+    targets), per-split mean-1 ``weights`` and the split indices.  The old
+    ``cqpes.lm`` training engine is *not* imported here; TensorFlow appears
+    only through ``cqpes.rnc.io`` when the checkpoint is written.
+    """
+    if has_forces:
+        raise NotImplementedError(
+            "The RNC-LM engine does not support force-aided fitting yet "
+            "(force head is backlog).  Use the 'lm' engine for force data."
+        )
+
+    from cqpes.rnc.spec import ParamSpec
+    from cqpes.rnc.trainer import TrainingSession
+
+    spec = ParamSpec.from_network_config(
+        config.network, input_dim=int(fit_x.shape[1])
+    )
+
+    # one scaled output unit in meV (same convention as the classic path)
+    s_v = (dataset.V_max - dataset.V_min) / 2.0
+    e_unit = s_v * 1.0e3
+
+    print(
+        f"  [{'NETWORK':^10}] PIP-NN {spec.widths} ({spec.activation}) | "
+        f"params={spec.n_params}"
+    )
+    session = TrainingSession(
+        spec,
+        fit_x,
+        fit_y,
+        train_idx=subset_idx_map["train"],
+        valid_idx=subset_idx_map.get("valid"),
+        test_idx=subset_idx_map.get("test"),
+        sample_weight=weights,
+        cfg=config.rnc_lm.to_minimize(),
+        workdir=workspace.path,
+        epochs=config.fit.epoch,
+        patience=config.fit.patience,
+        e_unit=e_unit,
+        train_config=config,
+    )
+
+    trainer = session.trainer
+    print(
+        f"  [{'ENGINE':^10}] cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
+        f"accept={config.rnc_lm.accept}, solve={trainer.solve_kind})"
+    )
+
+    result = session.run()
+
+    print(
+        f"  [{'RESULT':^10}] stopped={result.stopped} | "
+        f"epochs={len(result.logs)} | best epoch={result.best_epoch} | "
+        f"best {session.monitor}={result.best_val:.6e} | "
+        f"checkpoints={len(result.checkpoints)}"
+    )
+
+    return result
+
+
 def run_train(
     config: TrainConfig,
     weighting: Optional[str] = None,
 ) -> None:
-    # lazy import
-    from cqpes._env import _setup_tensorflow
+    """Train a PIP-NN PES.
 
-    _setup_tensorflow(use_gpu=True)
+    Two engines, selected by the config key:
 
-    import tensorflow as tf
-    from tensorflow.keras.callbacks import ModelCheckpoint  # type: ignore
-    from tensorflow.keras.callbacks import TensorBoard  # type: ignore
-    from tensorflow.keras.callbacks import EarlyStopping #type: ignore
-
-    from cqpes.utils.model import (
-        PhysicalResidualMetric,
-        PIPNNForceModel,
-        build_network,
-    )
+    * ``"lm"``     -- classic LM through the upstream ``tf_levenberg_marquardt``
+      package (the TensorFlow path; imported only when this engine is chosen);
+    * ``"rnc-lm"`` -- the JAX RNC-LM engine (``cqpes.rnc``): the fit runs in
+      JAX and **no RNC field is ever handed to the TF code**.  TensorFlow is
+      touched only to serialize the checkpoint (``cqpes.rnc.io`` writes the
+      same ``.weights.h5`` layout the rest of the toolchain reads).
+    """
 
     # 1. create context
     workspace = ExperimentWorkspace.create(config.workdir)
@@ -286,7 +356,38 @@ def run_train(
     weights = _evaluate_weights(weighting_func, V)
     weights = _normalise_weights_per_split(weights, subset_idx_map)
 
-    # 5. build network
+    # 4.5 engine routing: the RNC-LM engine is a separate, TensorFlow-free path
+    if config.rnc_lm is not None:
+        _run_rnc_engine(
+            config=config,
+            dataset=dataset,
+            fit_x=fit_x,
+            fit_y=fit_y,
+            weights=weights,
+            subset_idx_map=subset_idx_map,
+            workspace=workspace,
+            has_forces=has_forces,
+        )
+
+        return
+
+    # 5. classic LM (TensorFlow): imported here so the RNC path stays JAX-only
+    from cqpes._env import _setup_tensorflow
+
+    _setup_tensorflow(use_gpu=True)
+
+    import tensorflow as tf
+    from tensorflow.keras.callbacks import EarlyStopping  # type: ignore
+    from tensorflow.keras.callbacks import ModelCheckpoint  # type: ignore
+    from tensorflow.keras.callbacks import TensorBoard  # type: ignore
+
+    from cqpes.utils.model import (
+        PhysicalResidualMetric,
+        PIPNNForceModel,
+        build_network,
+    )
+
+    # build network
     if has_forces:
         print(f"  [{'NETWORK':^10}] Constructing PIP-NN (forces + energy) with LM Optimizer...")
 
@@ -307,40 +408,18 @@ def run_train(
 
         model = build_network(config, input_dim=X.shape[1])
 
-    # lm optimizer: engine routing by config key
-    #   "lm"     -> upstream tf_levenberg_marquardt package (legacy, verbatim)
-    #   "rnc-lm" -> vendored cqpes.lm fork (trust-ratio + geodesic curvature)
-    if config.rnc_lm is not None:
-        from cqpes import lm  # vendored fork
+    # classic LM only: the upstream package, untouched
+    import tf_levenberg_marquardt as lm
 
-        lm_cfg = config.rnc_lm
-        compile_kwargs = dict(
-            damping_algorithm=lm.damping.DampingAlgorithm(
-                adaptive_scaling=lm_cfg.adaptive_scaling,
-                fletcher=lm_cfg.fletcher,
-            ),
-            solve_method=lm_cfg.solve_method,
-            jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
-            step_control=lm_cfg.step_control,
-            eta_acc=lm_cfg.eta_acc,
-            max_t_retries=lm_cfg.max_t_retries,
-            rnc_order=lm_cfg.rnc_order,
-            fd_h_rel=lm_cfg.fd_h_rel,
-            alpha_ga=lm_cfg.alpha_ga,
-            lambda_min=lm_cfg.lambda_min,
-        )
-    else:
-        import tf_levenberg_marquardt as lm  # upstream package, untouched
-
-        lm_cfg = config.lm
-        compile_kwargs = dict(
-            damping_algorithm=lm.damping.DampingAlgorithm(
-                adaptive_scaling=lm_cfg.adaptive_scaling,
-                fletcher=lm_cfg.fletcher,
-            ),
-            solve_method=lm_cfg.solve_method,
-            jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
-        )
+    lm_cfg = config.lm
+    compile_kwargs = dict(
+        damping_algorithm=lm.damping.DampingAlgorithm(
+            adaptive_scaling=lm_cfg.adaptive_scaling,
+            fletcher=lm_cfg.fletcher,
+        ),
+        solve_method=lm_cfg.solve_method,
+        jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
+    )
     print(f"  [{'ENGINE':^10}] {lm.__name__}")
 
     model_wrapper = lm.model.ModelWrapper(model)  # type: ignore
