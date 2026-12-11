@@ -17,17 +17,13 @@ Typical usage::
         },
         "fit": {"lr": 0.5, "epoch": 1000, "batch_size": -1},
         "rnc-lm": {
-            "adaptive_scaling": false,
-            "fletcher": false,
-            "solve_method": "solve",
-            "jacobian_max_num_rows": 500,
-            "step_control": "trust_ratio",
             "rnc_order": 2,
+            "accept": "strict",
+            "adaptive_scaling": false,
+            "lam0": 1e-02,
+            "lambda_floor": 1e-02,
             "eta_acc": 0.1,
-            "max_t_retries": 3,
-            "fd_h_rel": 1e-05,
-            "alpha_ga": 0.75,
-            "lambda_min": 0.01
+            "max_t_retries": 3
         },
         "split": [0.9, 0.05, 0.05]
     }
@@ -39,15 +35,19 @@ the fit is a weighted least squares -- identical to ``cqpes train``::
 
     cqpes transfer transfer.json -w weighting.py
 
-The LM engine must be specified here as either ``rnc-lm`` or ``lm``: the
-parent ``train.json`` settings are **not** inherited.  A configuration tuned
-for the full network (thousands of parameters, dense and well-conditioned
-Jacobian) is not a valid optimizer for a 33-65 parameter linear head on
-frozen, strongly collinear features.  In particular the parent's
-``lambda_min`` is typically small enough to be a no-op (the engine's internal
-``min_value = 1e-10`` overrides it), which silently removes the only variance
-control the transfer fit has.  See ``_warn_inert_lambda_min`` in
-``cqpes/pipeline/transfer.py``.
+The engine must be specified here, as exactly one of ``rnc-lm`` (the JAX
+engine, ``cqpes.rnc.config.RNCConfig``) or ``lm`` (classic TensorFlow LM,
+``cqpes.types.train.LMConfig``): the parent ``train.json`` settings are
+**not** inherited.  A configuration tuned for the full network (thousands of
+parameters, dense and well-conditioned Jacobian) is not a valid optimizer for
+a 33-65 parameter linear head on frozen, strongly collinear features.  In
+particular the parent's ``lambda_min`` is typically small enough to be a
+no-op (the classic engine clamps the damping at its own ``min_value``), which
+silently removes the only variance control the transfer fit has.
+
+Two semantics differ between the engines with ``-w`` (see the module docstring
+of ``cqpes.pipeline.transfer``): ``rnc-lm`` fits a weighted least squares,
+``lm`` only weights the reported/monitored errors.
 """
 
 import json

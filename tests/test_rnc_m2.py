@@ -30,6 +30,7 @@ import jax.numpy as jnp
 
 # importing the package initialises ``jax_enable_x64`` before any array exists
 from cqpes.rnc import driver as D
+from cqpes.rnc import controller as C
 from cqpes.rnc.controller import (
     Controller,
     ControllerConfig,
@@ -152,6 +153,35 @@ class APrioriGuessTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             ControllerConfig(t_guess_floor=0.0)
+
+
+class DampingIncreaseTest(unittest.TestCase):
+    """`increase_lambda`: Eq. 40's ``2 * lam`` plus the ``lam = 0`` escape."""
+
+    def test_doubles_and_caps(self):
+        cfg = C.ControllerConfig(inc_factor=2.0, lam_max=1e3)
+
+        self.assertEqual(C.increase_lambda(1e-3, cfg), 2e-3)
+        self.assertEqual(C.increase_lambda(1e3, cfg), 1e3)  # capped
+        self.assertEqual(C.increase_lambda(600.0, cfg), 1e3)
+
+    def test_zero_damping_escapes_to_the_textbook_start(self):
+        """C4: escaping to `lam_floor` needed ~25 doubling rounds to bite."""
+        cfg = C.ControllerConfig(lam_floor=1e-8, lam_min=1e-10, lam_max=1e10)
+
+        self.assertEqual(C.increase_lambda(0.0, cfg), 1.0)
+
+    def test_escape_respects_the_floor_and_the_cap(self):
+        cfg = C.ControllerConfig(lam_floor=5.0, lam_min=1e-10, lam_max=1e10)
+        self.assertEqual(C.increase_lambda(0.0, cfg), 5.0)
+
+        cfg = C.ControllerConfig(lam_floor=1e-8, lam_min=1e-10, lam_max=0.5)
+        self.assertEqual(C.increase_lambda(0.0, cfg), 0.5)
+
+    def test_a_positive_damping_is_only_doubled(self):
+        cfg = C.ControllerConfig(inc_factor=2.0, lam_max=1e10)
+
+        self.assertEqual(C.increase_lambda(1e-9, cfg), 2e-9)
 
 
 class CurveSearchTest(unittest.TestCase):

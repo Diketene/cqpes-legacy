@@ -54,6 +54,89 @@ class NoRncLeakTest(unittest.TestCase):
         self.assertIn("RNCConfig", str(fields["rnc_lm"].type))  # new engine schema
 
 
+class DocstringExampleTest(unittest.TestCase):
+    """`cqpes/types/transfer.py`'s example must be a runnable 3.0 config."""
+
+    def test_example_block_validates(self):
+        import json
+
+        import cqpes.types.transfer as module
+        from cqpes.rnc.config import RNCConfig
+
+        doc = module.__doc__
+        start = doc.index("Typical usage::")
+        block, end = json.JSONDecoder().raw_decode(doc[doc.index("{", start):])
+
+        # the rest of the example is a JSON object: nothing may follow it
+        self.assertTrue(doc[doc.index("{", start) + end:].strip())
+
+        for key in ("parent", "data", "workdir", "fit", "split"):
+            self.assertIn(key, block)
+
+        # the engine block must be one of the two 3.0 schemas, not a 2.x leftover
+        engines = [k for k in ("rnc-lm", "lm") if k in block]
+        self.assertEqual(len(engines), 1)
+
+        if engines[0] == "rnc-lm":
+            cfg = RNCConfig.from_dict(block["rnc-lm"], strict=True)
+
+            self.assertIn(cfg.rnc_order, (1, 2, 3, 4, 5, 6))
+            for removed in ("fd_h_rel", "alpha_ga", "step_control", "solve_method"):
+                self.assertNotIn(removed, block["rnc-lm"])
+
+    def test_example_is_not_stale_about_removed_helpers(self):
+        import cqpes.types.transfer as module
+
+        # the docstring used to point at `_warn_inert_lambda_min`, which the
+        # classic path dropped when the RNC engine moved out of transfer
+        self.assertNotIn("_warn_inert_lambda_min", module.__doc__ or "")
+
+
+class WeightingModeTest(unittest.TestCase):
+    """C3: the console line and `transfer_info.json` must agree on the mode."""
+
+    def _config(self, engine: str):
+        import os
+        import tempfile
+
+        from cqpes.rnc.config import RNCConfig
+        from cqpes.types.transfer import TransferConfig
+        from cqpes.types.train import LMConfig
+
+        engine_block = {"rnc-lm": {"rnc_lm": RNCConfig()}, "lm": {"lm": LMConfig()}}
+        path = tempfile.mkdtemp()  # `parent` / `data` must exist
+
+        self.addCleanup(__import__("shutil").rmtree, path, True)
+
+        return TransferConfig(
+            parent=path, data=path, workdir=os.path.join(path, "w"),
+            **engine_block[engine],
+        )
+
+    def test_mode_follows_the_engine(self):
+        from cqpes.pipeline.transfer import _weighting_mode
+
+        self.assertEqual(_weighting_mode(self._config("rnc-lm")), "objective")
+        self.assertEqual(_weighting_mode(self._config("lm")), "log")
+
+    def test_note_table_covers_every_mode(self):
+        from cqpes.pipeline.transfer import _WEIGHTING_MODE_NOTE, _weighting_mode
+
+        for engine in ("rnc-lm", "lm"):
+            self.assertIn(_weighting_mode(self._config(engine)), _WEIGHTING_MODE_NOTE)
+
+    def test_console_and_json_share_the_helper(self):
+        """Both call sites must use `_weighting_mode`, not a literal."""
+        import inspect
+
+        import cqpes.pipeline.transfer as module
+
+        source = inspect.getsource(module)
+        self.assertNotIn('"mode": "objective"', source)
+        self.assertNotIn('"mode": "log"', source)
+        self.assertNotIn("mode=log", source)
+
+
 class SplitIndicesTest(unittest.TestCase):
     def test_partition_matches_requested_fractions(self):
         n, split = 200, [0.9, 0.05, 0.05]

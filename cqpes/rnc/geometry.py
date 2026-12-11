@@ -33,6 +33,9 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 from cqpes._env import _setup_jax
 
+# the cap-table convention is documented in one place; this module enforces it
+from .config import CAP_INDEX_NOTE
+
 # jax_enable_x64 must be set before the first array exists
 _setup_jax()
 
@@ -338,6 +341,23 @@ def rnc_coefficients(
     """
     if K < 1:
         raise ValueError(f"K must be >= 1, got {K}")
+
+    # A short table used to be padded with zeros, i.e. silently reinterpreted
+    # as "no caps" -- that is how a one-off indexing mistake stayed invisible
+    # for two rounds.  `alpha_n[n-1]` caps order `n`, so the table must cover
+    # indices up to `K - 1`; anything shorter is a caller bug, not a no-op.
+    if alpha_n is not None:
+        if isinstance(alpha_n, (int, float)):
+            raise TypeError(
+                "alpha_n must be a sequence of per-order caps (a scalar has to "
+                "be broadcast by the caller, e.g. `RNCConfig.to_minimize`)"
+            )
+
+        if len(alpha_n) < K:
+            raise ValueError(
+                f"alpha_n has {len(alpha_n)} entries but rnc_order is {K}: "
+                f"{CAP_INDEX_NOTE}, so it needs K entries."
+            )
 
     def _solve(sys_or_chol, b):
         if isinstance(sys_or_chol, DampedFactor):

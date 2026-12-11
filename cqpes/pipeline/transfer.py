@@ -14,17 +14,27 @@ Design notes
   is essential: the frozen first layer only makes sense in the input space it
   was trained on, and the output scaling must stay in sync with the weights.
 * Only trailing :class:`tf.keras.layers.Dense` layers are unfrozen.
-* The optimizer must be given explicitly in ``transfer.json`` (either an
-  ``lm`` block); the parent ``train.json`` settings are not
+* The optimizer must be given explicitly in ``transfer.json`` -- exactly one of
+  ``lm`` (classic TF) or ``rnc-lm`` (the JAX engine); the parent
+  ``train.json`` settings are not
   inherited, because an LM configuration tuned for the full network is not a
   valid optimizer for a linear head on frozen, strongly collinear features.
 * Optional per-sample energy weights are provided by a pluggable
-  ``weighting.py`` file (``cqpes transfer ... -w weighting.py``), with exactly
-  the same semantics as ``cqpes train -w``: the weights enter the residual
-  inside the engine (``r = sqrt(w) * (y - pred)``), i.e. the fit is a weighted
-  least squares, and the metrics / early stopping / ``val_wmse`` follow from
-  it.  Both pipelines share ``train._evaluate_weights`` (validation, mean-1
-  normalisation) and ``train._normalise_weights_per_split``.
+  ``weighting.py`` file (``cqpes transfer ... -w weighting.py``).  The
+  semantics follow the engine that runs the refit, exactly as in
+  ``cqpes train``:
+
+  - ``rnc-lm`` (``cqpes.rnc``): the weights enter the residual
+    (``r = sqrt(w) * (y - pred)``), i.e. a genuine weighted least squares;
+    ``transfer_info.json`` records ``weighting_semantics.mode = "objective"``.
+  - ``lm`` (upstream ``tf_levenberg_marquardt``): the weights only reach Keras'
+    metric stream, so the fitted objective is the unweighted one and only the
+    reported/monitored errors are weighted; ``mode = "log"``.  This is upstream
+    behaviour, not a choice of this pipeline.
+
+  The metrics / early stopping / ``val_wmse`` follow the same convention in
+  both cases.  Both pipelines share ``train._evaluate_weights`` (validation,
+  mean-1 normalisation) and ``train._normalise_weights_per_split``.
 """
 
 import glob
@@ -613,6 +623,22 @@ def _ecef_metrics(
 # --------------------------------------------------------------------------- #
 # main entry point
 # --------------------------------------------------------------------------- #
+#: how each engine treats `-w` (kept next to the console line and the JSON)
+_WEIGHTING_MODE_NOTE = {
+    "objective": "weights enter the fitted residual",
+    "log": "metrics + checkpoint selection only",
+}
+
+
+def _weighting_mode(config: "TransferConfig") -> str:
+    """``"objective"`` when the weights change the fit, else ``"log"``.
+
+    Single source of truth for the console line and
+    ``transfer_info.json["weighting_semantics"]["mode"]``.
+    """
+    return "objective" if config.rnc_lm is not None else "log"
+
+
 def _freeze_mask(spec, unfreeze_last: int) -> "np.ndarray":
     """Boolean flat mask that freezes every layer but the last ``unfreeze_last``.
 
@@ -733,7 +759,7 @@ def _run_transfer_rnc(
             os.path.abspath(weighting) if weighting is not None else "uniform"
         ),
         "weighting_semantics": {
-            "mode": "objective",
+            "mode": _weighting_mode(config),
             "monitor": "val_wmse = sum(w * e^2) / sum(w)",
             "reported_wrmse": "sqrt(sum(w * e^2) / sum(w))",
             "note": "weights enter the fitted residual (sqrt(w) * (y - pred))",
@@ -882,19 +908,19 @@ def run_transfer(
     )
 
     # ------------------------------------------------------------------ #
-    # 3. optional pluggable weighting -- same semantics as `cqpes train -w`
-    #
-    # The weights are handed to `keras.Model.fit(sample_weight=...)`, which
-    # forwards them to `Trainer.train_step`, where they enter the residual
-    # (`r = sqrt(w) * (y - pred)`).  The fitted objective is therefore a
-    # genuine weighted least squares, identical in both pipelines; the
-    # metrics / early stopping / `val_wmse` follow from it.
+    # 3. optional pluggable weighting -- same *option*, engine-dependent
+    #    semantics:
+    #      rnc-lm  -> the weight enters the residual (a genuine WLS)
+    #      lm      -> upstream `tf_levenberg_marquardt` only weights the
+    #                 metric stream, so the fitted objective stays unweighted
+    #    The console line and `transfer_info.json` both read the same mode.
     # ------------------------------------------------------------------ #
     weight_func = _load_weighting_func(weighting)
     weights = _evaluate_weights(weight_func, V)
+    weight_mode = _weighting_mode(config)
 
     print(
-        f"  [{'WEIGHT':^10}] mode=log (metrics + checkpoint selection) | "
+        f"  [{'WEIGHT':^10}] mode={weight_mode} ({_WEIGHTING_MODE_NOTE[weight_mode]}) | "
         f"w in [{weights.min():g}, {weights.max():g}], "
         f"{int(np.sum(weights < 1.0))}/{len(weights)} points down-weighted"
     )
@@ -1026,9 +1052,9 @@ def run_transfer(
     # configuration tuned for a full 8k-parameter fit (dense Jacobian, well
     # conditioned) is not a valid optimizer for a 33-65 parameter linear head
     # on frozen features, which are strongly collinear.  In particular the
-    # parent's `lambda_min` is usually small enough to be a no-op (see the
-    # warnings below), and silently reusing it removes the only variance
-    # control the TL fit has.
+    # parent's `lambda_min` is usually small enough to be a no-op (upstream
+    # `tf_levenberg_marquardt` clamps the damping at its own `min_value`), and
+    # silently reusing it removes the only variance control the TL fit has.
     # ------------------------------------------------------------------ #
     lm_cfg = config.lm
 
@@ -1190,7 +1216,7 @@ def run_transfer(
         # (metrics / early stopping / checkpoint selection) but not the LM
         # objective, which stays an unweighted MSE.
         "weighting_semantics": {
-            "mode": "log",
+            "mode": _weighting_mode(config),
             "monitor": "val_wmse = sum(w * e^2) / sum(w)",
             "reported_wrmse": "sqrt(sum(w * e^2) / sum(w))",
             "note": "weights do not enter the fitted objective (same as cqpes train -w)",

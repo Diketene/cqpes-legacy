@@ -50,6 +50,7 @@ import numpy as np
 
 from . import driver as D
 from . import functional as F
+from .config import CAP_INDEX_NOTE
 from . import geometry as GEOM
 from .controller import Controller
 from .spec import ParamSpec, Params
@@ -360,16 +361,40 @@ class Trainer:
         if getattr(self, "_jit_fns", None) is not None:
             return
 
+        # an all-zero table is the documented way of saying "no caps", so only
+        # a positive entry forces the eager path.  The length check mirrors
+        # `geometry.rnc_coefficients` -- the jit path never passes `alpha_n`
+        # on, so without it a malformed table would be rejected eagerly and
+        # silently accepted here (a `MinimizeConfig` built by hand can still
+        # carry one; `RNCConfig` normalises its own).
         if self.cfg.alpha_n is not None:
+            if isinstance(self.cfg.alpha_n, (int, float)):
+                raise TypeError(
+                    "cfg.alpha_n must be a per-order sequence of caps, not a "
+                    "scalar"
+                )
+
+            if len(self.cfg.alpha_n) < int(self.cfg.order):
+                raise ValueError(
+                    f"cfg.alpha_n has {len(self.cfg.alpha_n)} entries but order "
+                    f"is {int(self.cfg.order)}: {CAP_INDEX_NOTE}, so it needs "
+                    "`order` entries."
+                )
+
+        if self.cfg.alpha_n is not None and any(
+            float(c) > 0.0 for c in self.cfg.alpha_n
+        ):
             raise ValueError(
                 "cfg.jit=True does not support per-order norm caps (alpha_n): "
-                "the gating bookkeeping is Python-level.  Set alpha_n=None."
+                "the gating bookkeeping is Python-level.  Set jit=False (a "
+                "\"rnc-lm\" config with alpha_gn does that automatically)."
             )
 
         if self.cfg.fletcher:
             raise ValueError(
                 "cfg.jit=True does not support fletcher damping "
-                "(D = diag(J^T J)); use fletcher=False."
+                "(D = diag(J^T J)); set jit=False (a \"rnc-lm\" config with "
+                "fletcher does that automatically) or fletcher=False."
             )
 
         K = int(self.cfg.order)
@@ -381,6 +406,9 @@ class Trainer:
         @jax.jit
         def direction(flat, lam):
             JJ, rhs, r, J = self.assemble(flat)
+
+            # the stopping criteria of `driver.step` use the full-space rhs
+            rhs_norm = jnp.linalg.norm(rhs)
 
             if free is not None:
                 rhs = jnp.reshape(rhs, (-1,))[free]
@@ -397,7 +425,16 @@ class Trainer:
             )
             stacked = jnp.stack(res.c)
 
-            return stacked, -(c1 @ rhs), r, flat
+            # the same values the eager path uses for its decisions; the
+            # finiteness check is on c_1 only, exactly like `driver.step`
+            return (
+                stacked,
+                -(c1 @ rhs),
+                r,
+                lam_scale,
+                rhs_norm,
+                jnp.all(jnp.isfinite(stacked[0])),
+            )
 
         @jax.jit
         def a_priori(flat, stacked):
@@ -429,17 +466,70 @@ class Trainer:
         )
 
     def _epoch_jit(self, state: TrainState) -> Tuple[TrainState, EpochLogs]:
-        """One iteration with the compiled direction/trial, same semantics."""
+        """One iteration with the compiled direction/trial, same semantics.
+
+        "Same semantics" means the same *decisions* as :meth:`_epoch_eager`
+        (the same ``sigma``, ``loss_t``, ``lam_scale`` and the same stopping
+        criteria); the two paths are **not** bit-identical in long runs, because
+        XLA and the eager lowering sum in different orders (~1e-7 relative on
+        ``loss_t``), which a ``rho`` near a threshold can amplify into a
+        different ``lambda`` branch.  See ``MinimizeConfig.jit``.
+        """
         self._ensure_jit()
         controller, direction, trial, a_priori = self._jit_fns
 
-        stacked, sigma, r, _flat = direction(state.flat, state.lam)
+        stacked, sigma, r, lam_scale, rhs_norm, finite = direction(
+            state.flat, state.lam
+        )
         sigma = float(sigma)
+        lam_scale = float(lam_scale)
         loss0 = 0.5 * self.scale * float(jnp.sum(jnp.square(r)))
         norm = tuple(float(jnp.linalg.norm(stacked[i])) for i in range(stacked.shape[0]))
         u_dd = norm[0] ** 2  # D = I
 
         flat, lam = state.flat, state.lam
+
+        def _exit(stop, lam_next, exhausted):
+            """Return the point unchanged (the way `driver.step` reports a stop)."""
+            metrics = self._metrics(flat)
+            logs = EpochLogs(
+                epoch=state.epoch + 1,
+                loss=metrics["loss"],
+                mse=metrics["mse"],
+                wmse=metrics["wmse"],
+                damping_factor=lam_next,
+                t_acc=0.0,
+                accepted=False,
+                exhausted=exhausted,
+                c_norm=norm,
+                gated=(),
+                trials=0,
+                physical={k: v for k, v in metrics.items() if k.startswith("E_")},
+                stop=stop,
+            )
+
+            return (
+                TrainState(
+                    flat=flat, lam=lam_next, epoch=state.epoch + 1, loss=logs.loss
+                ),
+                logs,
+            )
+
+        # the two early exits of `driver.step` (identical thresholds)
+        if self.cfg.loss_tol is not None and loss0 < self.cfg.loss_tol:
+            return _exit("loss_tol", lam, False)
+
+        if self.cfg.rhs_tol is not None and float(rhs_norm) < self.cfg.rhs_tol:
+            return _exit("rhs_tol", lam, False)
+
+        # A singular reduced system (rank-deficient free subspace at lambda=0)
+        # gives non-finite coefficients; `driver.step` treats that like a failed
+        # factorization: raise the damping and rebuild the direction.
+        if not bool(finite):
+            lam_next = controller.increase(lam)
+            stop = "lam_max" if lam_next >= controller.cfg.lam_max else None
+
+            return _exit(stop, lam_next, True)
 
         t, trials = 1.0, 0
 
@@ -474,7 +564,7 @@ class Trainer:
             loss_t, point = trial(flat, stacked, jnp.asarray(t, self.spec.dtype))
             trials += 1
             decision = controller.trial(
-                loss0, float(loss_t), sigma, lam, t, retries, u_dd
+                loss0, float(loss_t), sigma, lam, t, retries, u_dd, lam_scale
             )
 
             if decision.accept:
@@ -490,7 +580,7 @@ class Trainer:
                 )
 
             if decision.exhausted:
-                lam_next = min(controller.cfg.inc_factor * lam, controller.cfg.lam_max)
+                lam_next = controller.increase(lam)
                 stop = "lam_max" if lam_next >= controller.cfg.lam_max else None
                 logs = _logs(flat, lam_next, False, True, 0.0, stop)
 

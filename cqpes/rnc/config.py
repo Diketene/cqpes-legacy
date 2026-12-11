@@ -32,6 +32,7 @@ and nothing else.
 
 from __future__ import annotations
 
+import numbers
 import warnings
 from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
@@ -73,6 +74,89 @@ UNSUPPORTED: Dict[str, Dict[str, str]] = {
 ORDERS = range(1, 7)
 
 
+#: how a per-order cap table is indexed.  This module is the only framework-free
+#: place both the schema and the numerical layers can import, so the wording
+#: lives here and `geometry` / `trainer` import it (the reverse import would drag
+#: jax into the config parser).
+CAP_INDEX_NOTE = (
+    "the table is indexed by n-1 (entry n-1 caps order n, entry 0 is a "
+    "placeholder for the always-uncapped order 1)"
+)
+
+
+def normalise_caps(caps: Any, order: int) -> Optional[Tuple[float, ...]]:
+    """Normalise an ``alpha_gn`` value to a ``(None | tuple[float, ...])`` table.
+
+    A scalar is broadcast to every order ``n >= 2`` (plus the index-0
+    placeholder), a 1-element sequence is read as that scalar, and any other
+    length is padded / truncated to ``order`` -- both with a ``UserWarning``
+    (``DeprecationWarning`` is hidden outside ``__main__``, which would make the
+    correction silent).  Lives in ``__post_init__`` rather than in
+    :meth:`RNCConfig.from_dict` so that direct construction, JSON parsing and
+    workspace snapshots all see the same table.
+    """
+    if caps is None:
+        return None
+
+    # `bool` is an `int` subclass and a str is a sequence of characters: both
+    # used to slip through (True -> cap 1, "0.5" -> "could not convert '.')")
+    if isinstance(caps, bool) or isinstance(caps, (str, bytes, bytearray)):
+        raise TypeError(
+            "alpha_gn must be a number or a sequence of numbers, got "
+            f"{type(caps).__name__} ({caps!r})"
+        )
+
+    if isinstance(caps, numbers.Real):  # covers int/float and numpy scalars
+        return (float(caps),) * max(order, 1)
+
+    try:
+        items = tuple(caps)
+    except TypeError:
+        raise TypeError(
+            "alpha_gn must be a number or a sequence of numbers, got "
+            f"{type(caps).__name__}"
+        ) from None
+
+    bad = [type(c).__name__ for c in items if isinstance(c, bool)
+           or not isinstance(c, numbers.Real)]
+
+    if bad:
+        raise TypeError(
+            f"alpha_gn entries must be numbers, got {bad}"
+        )
+
+    table = tuple(float(c) for c in items)
+
+    if len(table) == 1 and order > 1:
+        warnings.warn(
+            f"rnc-lm: 'alpha_gn' given as a 1-element sequence {table}: read "
+            "as the scalar (all orders). Use a scalar or a full per-order list "
+            "to silence this warning.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+        return table * max(order, 1)
+
+    if len(table) != order:
+        warnings.warn(
+            f"rnc-lm: 'alpha_gn' has {len(table)} entries but rnc_order is "
+            f"{order}; {CAP_INDEX_NOTE}. "
+            + (
+                f"Padding with {order - len(table)} zeros "
+                f"(orders {len(table) + 1}..{order} uncapped)."
+                if len(table) < order
+                else "Ignoring the extra entries."
+            ),
+            UserWarning,
+            stacklevel=3,
+        )
+
+        return (table + (0.0,) * order)[:order]
+
+    return table
+
+
 @dataclass(frozen=True)
 class RNCConfig:
     """Canonical ``"rnc-lm"`` schema.
@@ -104,12 +188,21 @@ class RNCConfig:
         gn_chunk: batch size used when accumulating ``J^T J`` (``None``: one
             pass, which keeps the whole Jacobian in memory).
         jit: compile the heavy part of an epoch (assembly + coefficient
-            recursion + trial loss).  Numerically identical (pinned by a test),
-            but several times faster; it requires ``alpha_gn=None`` and
-            ``fletcher=False``.
+            recursion + trial loss); several times faster.  It computes the
+            same quantities as the eager path -- the same ``sigma``,
+            ``loss_t``, ``lam_scale`` and the same stopping criteria -- but the
+            two are **not** bit-identical over long runs: XLA and the eager
+            lowering sum in different orders (~1e-7 relative on ``loss_t``), and
+            a trust ratio sitting on a ``rho`` threshold can then send
+            ``lambda`` down a different branch.  Short runs agree to roundoff
+            (pinned by a test); for bit-reproducible trajectories use
+            ``jit=False``.  A positive ``alpha_gn`` or ``fletcher=True``
+            switches ``jit`` off automatically (with a warning): the jit path
+            cannot do the gating bookkeeping and needs ``D = I``.
         alpha_gn: optional per-order norm cap of ``||c_n|| / n!`` relative to
-            ``||c_1||``; a scalar applies to every order ``n >= 2``, a sequence
-            is indexed by ``n`` (0 or ``None`` disables).  Off by default: an
+            ``||c_1||``.  A scalar applies to every order ``n >= 2``; a sequence
+            is indexed by ``n - 1`` (entry 0 is a placeholder, 0 disables the
+            cap of that order) and is normalised to ``rnc_order`` entries.  Off by default: an
             ill-conditioned ``G`` can amplify ``b_n`` along near-null
             directions, but the cap also limits the benefit of high orders.
     """
@@ -191,11 +284,47 @@ class RNCConfig:
         if self.gn_chunk is not None and int(self.gn_chunk) < 1:
             raise ValueError("gn_chunk must be a positive integer or None")
 
-        if self.alpha_gn is not None:
-            caps = self.alpha_gn
+        # normalise here (not in `from_dict`) so that direct construction, JSON
+        # parsing and snapshots all produce the same table -- and so that a
+        # scalar cannot reach the checks below as a non-iterable float
+        caps = normalise_caps(self.alpha_gn, self.rnc_order)
 
-            if any(float(c) < 0.0 for c in caps):
+        if caps is not None:
+            if any(c < 0.0 for c in caps):
                 raise ValueError("alpha_gn entries must be non-negative")
+
+            # (`normalise_caps` guarantees the length; `geometry` re-checks it
+            # for callers that bypass this schema)
+            object.__setattr__(self, "alpha_gn", caps)
+
+        # `jit` is only a speed switch; it must never make a documented field
+        # unusable.  The jitted epoch cannot do the per-order gating bookkeeping
+        # and Woodbury needs `D = I`, so it silently steps aside instead of
+        # raising on the first epoch (after the workspace was already created).
+        # only orders n >= 2 can be gated, i.e. entries 1.. of the table: a
+        # positive placeholder (index 0) means nothing, and at rnc_order = 1
+        # there is no c_2 to cap at all
+        caps_gate = (
+            caps is not None
+            and self.rnc_order >= 2
+            and any(c > 0.0 for c in caps[1:])
+        )
+
+        if self.jit and (caps_gate or self.fletcher):
+            reason = (
+                "alpha_gn (per-order gating is Python-level)"
+                if caps_gate
+                else "fletcher (its D = diag(J^T J) breaks the Woodbury identity)"
+            )
+            warnings.warn(
+                f"rnc-lm: jit=True is not compatible with {reason}; "
+                "falling back to jit=False (it is only a speed switch).",
+                UserWarning,
+                stacklevel=2,
+            )
+            # frozen dataclass: normalising in __post_init__ is the sanctioned
+            # escape hatch, and it keeps the *effective* value in snapshots
+            object.__setattr__(self, "jit", False)
 
     # ------------------------------------------------------------------ #
     # conversions
@@ -299,9 +428,16 @@ class RNCConfig:
             )
 
             if "alpha_gn" not in raw:
+                # `caps[n - 1]` applies to order `n`, so the legacy K=2 gate
+                # lives at index 1: the list must always have room for it, even
+                # when `rnc_order` is 1 (inert) or 2 (the default, where the
+                # old `max(order - 1, 1)` length raised IndexError).
                 order = int(raw.get("rnc_order", cls.rnc_order))
-                caps = [0.0] * max(order - 1, 1)
-                caps[1] = alpha_ga  # index 1 -> c_2
+                caps = [0.0] * max(order, 1)
+
+                if len(caps) > 1:  # K = 1 has no c_2: the gate is inert
+                    caps[1] = alpha_ga
+
                 raw["alpha_gn"] = caps
 
         # fields that cannot mean anything any more
@@ -366,14 +502,8 @@ class RNCConfig:
 
             kwargs[key] = value
 
-        if "alpha_gn" in kwargs and kwargs["alpha_gn"] is not None:
-            cap = kwargs["alpha_gn"]
-
-            if isinstance(cap, (int, float)):
-                order = int(kwargs.get("rnc_order", cls.rnc_order))
-                kwargs["alpha_gn"] = tuple(float(cap) for _ in range(max(order - 1, 1)))
-            else:
-                kwargs["alpha_gn"] = tuple(float(c) for c in cap)
+        # `alpha_gn` is normalised by `__post_init__` (see `normalise_caps`),
+        # so direct construction and this parser cannot disagree.
 
         return cls(**kwargs)
 

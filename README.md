@@ -184,7 +184,9 @@ By default, all samples are weighted equally. To emphasize specific energy regio
 
 If the flag is omitted, CQPES reports that uniform weighting is active.
 
-> **What the weights do (v2.5, `train` and `transfer` identical).** `-w` defines a **weighted least-squares** problem. The weight enters the residual inside the engine (`Trainer._residuals`: `r = sqrt(w) * (y - pred)`), so it changes the Jacobian (`JᵀWJ`), the LM/RNC solution and the fitted objective — exactly as `∑ w·(y−pred)²`. Weights are normalised to mean 1 (per split), which makes an overall rescaling of the weighting function a no-op (important because `λ·D` does not scale with `w`) and makes `loss == wmse` and `val_loss == val_wmse`; `mse` remains the unweighted reference. `val_wmse` still drives early stopping and the checkpoint selection (`monitor="val_wmse"`, `save_best_only`). Without `-w` every weight is 1 and the results are bit-identical to v2.4.0.
+> **What the weights do depends on the engine.** With `rnc-lm` (the JAX engine), `-w` defines a **weighted least-squares** problem: the weight enters the residual (`r = sqrt(w) * (y - pred)`), so it changes the Jacobian (`JᵀWJ`), the RNC solution and the fitted objective — exactly as `∑ w·(y−pred)²`. Weights are normalised to mean 1 (per split), which makes an overall rescaling of the weighting function a no-op (important because `λ·D` does not scale with `w`) and makes `loss == wmse` and `val_loss == val_wmse`; `mse` remains the unweighted reference. `val_wmse` drives early stopping and the checkpoint selection (`monitor="val_wmse"`, `save_best_only`). Without `-w` every weight is 1, i.e. the plain unweighted problem; the engine was rewritten in 3.0, so its numbers are not bit-comparable with pre-3.0 runs.
+>
+> With the classic `lm` engine, `-w` keeps its upstream behaviour: the weights only reach Keras' metric stream, so the **fitted objective stays unweighted** and only the reported/monitored errors are weighted. That engine (upstream `tf_levenberg_marquardt`) is untouched by 3.0: without `-w` its results are bit-identical to v2.4.0. `transfer_info.json` records which convention applied (`weighting_semantics.mode` = `objective` vs `log`).
 
 #### Force-Aided Fitting (Gradients)
 
@@ -306,13 +308,25 @@ Field notes:
   `C = 1/2 ||r||^2`.
 - `gn_chunk` -- batch chunk size when accumulating `J^T J` (bounds peak memory;
   `null` = one pass).
+- `jit` -- compile the heavy part of an epoch (default `true`). The jitted and
+  eager paths take the same decisions (`sigma`, `loss_t`, the damping scale, the
+  stopping criteria) but are **not** bit-identical over long runs: XLA and the
+  eager lowering sum in a different order (~1e-7 relative on the trial loss), and
+  a trust ratio sitting on a `rho` threshold can then send `lambda` down a
+  different branch. Short runs agree to roundoff; set `"jit": false` for
+  bit-reproducible trajectories (it costs several times the wall clock).
 - `t_guess` -- `"one"` (default, the paper: every new curve is first tried at
   `t = 1`) or `"quadratic"` (warm start from the objective's Taylor
   coefficients; fewer wasted curve evaluations for `rnc_order <= 2`, but it
   under-estimates the length a high-order curve can afford).
-- `alpha_gn` -- optional per-order norm cap `||c_n||/n! <= alpha * ||c_1||`
-  (scalar: every order `n >= 2`; list: indexed by `n`).  Off by default; useful
-  when a nearly singular `G` amplifies high-order coefficients.
+- `alpha_gn` -- optional per-order norm cap `||c_n||/n! <= alpha * ||c_1||`.
+  A scalar applies to every order `n >= 2`; a list is indexed by `n - 1` (entry
+  0 is an unused placeholder for order 1, entry `n-1` caps order `n`, `0`
+  disables that order) and is normalised to `rnc_order` entries -- a 1-element
+  list is read as the scalar and a short/long list is padded/truncated with a
+  warning.  Off by default; useful when a nearly singular `G` amplifies
+  high-order coefficients.  A positive table (like `fletcher: true`) switches
+  `jit` off automatically.
 
 Upgrading a pre-3.0 config: `fd_h_rel` is gone (the engine uses exact Taylor
 coefficients) and is a hard error when training; `alpha_ga`,

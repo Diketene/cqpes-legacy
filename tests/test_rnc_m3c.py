@@ -96,7 +96,7 @@ class DefaultsTest(unittest.TestCase):
             adaptive_scaling=False,
             fletcher=True,
             gn_scale=1.0,
-            alpha_gn=(0.0, 0.5, 0.5),
+            alpha_gn=(0.0, 0.5, 0.5, 0.0),
         )
         mini = cfg.to_minimize()
 
@@ -105,7 +105,7 @@ class DefaultsTest(unittest.TestCase):
         self.assertFalse(mini.adaptive_scaling)
         self.assertTrue(mini.fletcher)
         self.assertEqual(mini.scale, 1.0)
-        self.assertEqual(tuple(mini.alpha_n), (0.0, 0.5, 0.5))
+        self.assertEqual(tuple(mini.alpha_n), (0.0, 0.5, 0.5, 0.0))
         self.assertEqual(
             mini.controller,
             ControllerConfig(
@@ -130,10 +130,13 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual(cfg.rnc_order, 4)
         self.assertEqual(cfg.gn_chunk, 500)
         self.assertEqual(cfg.lambda_floor, 1e-08)
-        # alpha_ga applied to order 2 only: index 1 of a length-(K-1) list
-        self.assertEqual(cfg.alpha_gn, (0.0, 0.75, 0.0))
-        # fd_h_rel dropped, solve_method ignored
-        self.assertEqual(len(messages), 5)
+        # alpha_ga applied to order 2 only: index 1 of a length-K table
+        self.assertEqual(cfg.alpha_gn, (0.0, 0.75, 0.0, 0.0))
+        # fd_h_rel dropped, solve_method ignored, three renames, and the jit
+        # fallback (the legacy gate is a positive cap, which jit cannot honour)
+        self.assertEqual(len(messages), 6)
+        self.assertTrue(any("falling back to jit=False" in m for m in messages))
+        self.assertFalse(cfg.jit)
         self.assertTrue(any("fd_h_rel" in m for m in messages))
         self.assertTrue(any("solve_method" in m for m in messages))
 
@@ -182,10 +185,146 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual(cfg.rnc_order, 2)
         self.assertTrue(any("classic" in m for m in messages))
 
-    def test_scalar_alpha_gn_broadcasts(self):
-        cfg, _ = _parse({"rnc_order": 4, "alpha_gn": 1.5}, strict=True)
+    def test_alpha_ga_alias_works_for_every_order(self):
+        """B2: the legacy K=2 gate must not IndexError on short cap lists."""
+        for order in range(1, 7):
+            with self.subTest(order=order):
+                cfg, messages = _parse(
+                    {"rnc_order": order, "alpha_ga": 0.75}, strict=True
+                )
 
-        self.assertEqual(cfg.alpha_gn, (1.5, 1.5, 1.5))
+                self.assertEqual(cfg.rnc_order, order)
+                # caps[n-1] applies to order n, so the legacy value sits at
+                # index 1; the table itself is normalised to `order` entries
+                self.assertEqual(len(cfg.alpha_gn), order)
+
+                if order == 1:  # K = 1 has no c_2: the gate is inert
+                    self.assertEqual(sum(1 for v in cfg.alpha_gn if v), 0)
+                else:
+                    self.assertEqual(cfg.alpha_gn[1], 0.75)
+                    self.assertEqual(sum(1 for v in cfg.alpha_gn if v), 1)
+                self.assertTrue(any("alpha_ga" in m for m in messages))
+
+    def test_alpha_ga_alias_does_not_mask_the_fd_h_rel_error(self):
+        """B2: the friendly 'removed field' error must still be reachable."""
+        with self.assertRaises(ValueError) as ctx:
+            _parse({"rnc_order": 2, "alpha_ga": 0.75, "fd_h_rel": 1e-5}, strict=True)
+
+        self.assertIn("fd_h_rel", str(ctx.exception))
+
+    def test_scalar_alpha_gn_broadcasts_to_the_full_table(self):
+        """C1: `caps[n-1]` caps order `n`, so the table needs `order` entries
+        (the old broadcast produced ``order - 1`` and silently dropped the cap
+        of the *highest* order -- and for the default order 2 it produced a
+        single entry on the placeholder, i.e. a no-op)."""
+        for order in range(1, 7):
+            with self.subTest(order=order):
+                cfg, _ = _parse({"rnc_order": order, "alpha_gn": 1.5}, strict=True)
+
+                self.assertEqual(cfg.alpha_gn, (1.5,) * max(order, 1))
+                self.assertEqual(len(cfg.alpha_gn), order)
+
+    def test_single_entry_sequence_is_read_as_the_scalar(self):
+        """C5: a 1-element list used to land on the placeholder and do nothing."""
+        cfg, messages = _parse({"rnc_order": 3, "alpha_gn": [0.75]}, strict=True)
+
+        self.assertEqual(cfg.alpha_gn, (0.75, 0.75, 0.75))
+        self.assertTrue(any("1-element sequence" in m for m in messages))
+
+    def test_short_and_long_sequences_are_normalised_with_a_warning(self):
+        """C5: padding / truncation is announced, never silent."""
+        cfg, messages = _parse({"rnc_order": 4, "alpha_gn": [0.0, 0.5]}, strict=True)
+
+        self.assertEqual(cfg.alpha_gn, (0.0, 0.5, 0.0, 0.0))
+        self.assertTrue(any("has 2 entries" in m and "Padding" in m for m in messages))
+
+        cfg, messages = _parse(
+            {"rnc_order": 2, "alpha_gn": [0.0, 0.5, 0.0, 0.0]}, strict=True
+        )
+
+        self.assertEqual(cfg.alpha_gn, (0.0, 0.5))
+        self.assertTrue(any("Ignoring the extra entries" in m for m in messages))
+
+    def test_direct_construction_matches_from_dict(self):
+        """R1: `RNCConfig(alpha_gn=0.75)` must behave like the parsed form.
+
+        `__post_init__` used to iterate the raw field, so a directly
+        constructed config raised `TypeError: 'float' object is not iterable`
+        while `from_dict` accepted the same value.
+        """
+        cases = (
+            {"rnc_order": 3, "alpha_gn": 0.75},
+            {"rnc_order": 3, "alpha_gn": (0.75, 0.75, 0.75)},
+            {"rnc_order": 3, "alpha_gn": (0.0, 0.75)},
+            {"rnc_order": 4, "alpha_gn": (0.0, 0.75, 0.25, 0.5)},
+            {"rnc_order": 2, "alpha_gn": 0.0},
+        )
+
+        for raw in cases:
+            with self.subTest(raw=raw):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    direct = RNCConfig(**raw)
+                    parsed = RNCConfig.from_dict(raw, strict=True)
+
+                self.assertEqual(direct, parsed)
+                self.assertEqual(len(direct.alpha_gn), raw["rnc_order"])
+                self.assertEqual(direct.jit, parsed.jit)
+
+    def test_order_one_never_needs_the_jit_fallback(self):
+        """E5: K = 1 has no c_2, so a cap cannot do anything there."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cfg = RNCConfig(rnc_order=1, alpha_gn=0.75)
+
+        self.assertTrue(cfg.jit)
+        self.assertEqual(len(caught), 0)
+
+        # a positive *placeholder* (index 0) is meaningless at any order
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cfg = RNCConfig(rnc_order=3, alpha_gn=(0.75, 0.0, 0.0))
+
+        self.assertTrue(cfg.jit)
+        self.assertEqual(len(caught), 0)
+
+    def test_non_numeric_caps_are_rejected_clearly(self):
+        """E6: numpy scalars work, str/bool/garbage get a readable error."""
+        import numpy as np
+
+        cfg = RNCConfig(rnc_order=3, alpha_gn=np.int64(1))
+
+        self.assertEqual(cfg.alpha_gn, (1.0, 1.0, 1.0))
+
+        for bad in ("0.5", True, object(), [0.0, "x"], [0.0, True]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TypeError) as ctx:
+                    RNCConfig(rnc_order=3, alpha_gn=bad)
+
+                message = str(ctx.exception)
+                self.assertIn("alpha_gn", message)
+                self.assertNotIn("could not convert", message)
+
+    def test_jit_steps_aside_for_alpha_gn_and_fletcher(self):
+        """C2: `jit` is a speed switch; it must not make a field unusable."""
+        for raw in ({"fletcher": True}, {"alpha_gn": 0.5}):
+            with self.subTest(raw=raw):
+                cfg, messages = _parse(raw, strict=True)
+
+                self.assertFalse(cfg.jit)
+                self.assertTrue(any("falling back to jit=False" in m for m in messages))
+
+        # an all-zero table disables the gating, so jit may stay on
+        cfg, messages = _parse({"alpha_gn": 0.0}, strict=True)
+
+        self.assertTrue(cfg.jit)
+        self.assertEqual(messages, [])
+
+        # ... and an explicit `jit: false` is silent
+        cfg, messages = _parse({"fletcher": True, "jit": False}, strict=True)
+
+        self.assertFalse(cfg.jit)
+        self.assertEqual(messages, [])
 
     def test_empty_and_missing_blocks(self):
         for raw in (None, {}):

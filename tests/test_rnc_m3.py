@@ -17,6 +17,7 @@ Run::
 """
 
 import unittest
+import unittest.mock
 
 import numpy as np
 
@@ -274,7 +275,15 @@ class UnderdeterminedPathTest(unittest.TestCase):
 
 
 class JitPathTest(unittest.TestCase):
-    """`cfg.jit=True` must be a pure speed toggle (same trajectory)."""
+    """`cfg.jit=True` computes the same epoch.
+
+    The two paths make the *same decisions* (same ``sigma``, ``loss_t``,
+    ``lam_scale``, same stopping criteria); they are not bit-identical over long
+    runs because XLA and the eager lowering reduce in different orders (~1e-7
+    relative), which a trust ratio sitting on a threshold can amplify.  Short
+    runs on the fixtures below do agree to roundoff, and the decision inputs are
+    compared directly in ``test_decision_inputs_match``.
+    """
 
     def _pair(self, order=3):
         spec = _spec()
@@ -292,7 +301,8 @@ class JitPathTest(unittest.TestCase):
             jitted.fit(jitted.initial_state(init), epochs=3),
         )
 
-    def test_same_trajectory(self):
+    def test_same_trajectory_on_the_fixture(self):
+        """Three epochs on a toy problem: bitwise agreement (roundoff level)."""
         for order in (1, 3):
             with self.subTest(order=order):
                 eager, _jitted, _init, (sa, la), (sb, lb) = self._pair(order)
@@ -366,6 +376,87 @@ class JitPathTest(unittest.TestCase):
 
         self.assertLess(totals["quadratic"], totals["one"])
 
+    def test_uses_the_same_lam_scale_in_both_paths(self):
+        """B3: the trust ratio must see ``lam * max(diag(J^T J))`` on both paths."""
+        from cqpes.rnc import controller as C
+
+        spec = _spec()
+        x, y = _data(spec)
+        # scale the inputs so that max(diag(J^T J)) is far from 1: with an
+        # unscaled fixture the two candidates (``lam_scale`` and its default
+        # ``1.0``) would be numerically indistinguishable and the test vacuous.
+        x = 25.0 * x
+        init = spec.init(jax.random.PRNGKey(3))
+
+        seen = {}
+        original = C.Controller.trial
+
+        def spy(self, loss0, loss_t, sigma, lam, t, retries, u_dd=1.0, lam_scale=1.0):
+            seen[label].append(float(lam_scale))
+
+            return original(self, loss0, loss_t, sigma, lam, t, retries, u_dd, lam_scale)
+
+        for label, jit in (("eager", False), ("jit", True)):
+            seen[label] = []
+            cfg = D.MinimizeConfig(order=2, lam0=1e-3, jit=jit)
+            trainer = Trainer(spec, x, y, cfg=cfg)
+
+            with unittest.mock.patch.object(C.Controller, "trial", spy):
+                trainer.fit(trainer.initial_state(init), epochs=2)
+
+        self.assertTrue(any(abs(v - 1.0) > 1e-6 for v in seen["eager"]))
+        self.assertEqual(len(seen["eager"]), len(seen["jit"]))
+
+        for a, b in zip(seen["eager"], seen["jit"]):
+            self.assertAlmostEqual(a, b, places=12)
+
+    def test_stopping_criteria_are_shared(self):
+        """B4: ``loss_tol`` / ``rhs_tol`` stop the jitted path too."""
+        spec = _spec()
+        x, y = _data(spec)
+
+        for field, tol in (("loss_tol", 1e9), ("rhs_tol", 1e9)):
+            for jit in (False, True):
+                with self.subTest(field=field, jit=jit):
+                    cfg = D.MinimizeConfig(order=2, lam0=1e-3, jit=jit, **{field: tol})
+                    trainer = Trainer(spec, x, y, cfg=cfg)
+                    _state, logs = trainer.fit(trainer.initial_state(), epochs=3)
+
+                    self.assertEqual(len(logs), 1)
+                    self.assertEqual(logs[0].stop, field)
+
+    def test_singular_reduced_system_is_guarded_in_both_paths(self):
+        """B4: non-finite ``c_1`` raises the damping instead of leaking NaN."""
+        # y depends on the first input column only -> the second is a null
+        # direction, so ``J^T J`` is singular at lam = 0.
+        rng = np.random.default_rng(0)
+        x = np.concatenate([rng.normal(size=(60, 1)), np.zeros((60, 1))], axis=1)
+        y = 2.0 * x[:, :1] + 0.01 * rng.normal(size=(60, 1))
+
+        spec = ParamSpec(widths=(2, 1), activation="linear")
+        init = {"W0": np.array([[1.0], [0.0]]), "b0": np.array([0.0])}
+
+        got = {}
+
+        for jit in (False, True):
+            trainer = Trainer(spec, x, y, cfg=D.MinimizeConfig(order=2, lam0=0.0, jit=jit))
+            state, logs = trainer.fit(trainer.initial_state(init), epochs=1)
+            got[jit] = (
+                bool(logs[0].exhausted),
+                int(logs[0].trials),
+                float(logs[0].damping_factor),
+                np.asarray(state.flat),
+            )
+
+            self.assertTrue(np.all(np.isfinite(np.asarray(state.flat))))
+
+        # same report, same forward progress of the damping (lam = 0 escapes to
+        # lam_floor instead of staying at zero forever)
+        self.assertEqual(got[False][:2], got[True][:2])
+        # C4: the escape must actually regularize (not land on lam_floor = 1e-8)
+        self.assertGreater(got[False][2], 1e-4)
+        np.testing.assert_allclose(got[False][3], got[True][3])
+
     def test_unsupported_options_are_rejected(self):
         spec = _spec()
         x, y = _data(spec, n=300)  # overdetermined: the rejection is the jit one
@@ -381,6 +472,92 @@ class JitPathTest(unittest.TestCase):
 
                 with self.assertRaises(ValueError):
                     trainer.epoch(trainer.initial_state())
+
+
+class AlphaCapTest(unittest.TestCase):
+    """C1: a scalar `alpha_gn` must gate orders 2..K (table length = order)."""
+
+    def test_scalar_cap_gates_every_order(self):
+        from cqpes.rnc.config import RNCConfig
+
+        x, y = _data(_spec(width=(6, 6)))
+        spec = _spec(width=(6, 6))
+        init = spec.init(jax.random.PRNGKey(5))
+
+        for order in range(2, 7):
+            with self.subTest(order=order):
+                cfg = RNCConfig.from_dict(
+                    {"rnc_order": order, "alpha_gn": 1e-9}, strict=True
+                )
+                trainer = Trainer(spec, x, y, cfg=cfg.to_minimize())
+                _state, logs = trainer.fit(trainer.initial_state(init), epochs=1)
+
+                # a 1e-9 cap on ||c_n||/n! is hit by every order
+                self.assertEqual(tuple(logs[0].gated), tuple(range(2, order + 1)))
+                self.assertFalse(cfg.jit, "alpha_gn must switch the jit path off")
+
+    def test_cap_actually_shrinks_the_high_order_coefficient(self):
+        """The gate must change c_K, not just bookkeeping."""
+        from cqpes.rnc.config import RNCConfig
+
+        spec = _spec(width=(6, 6))
+        x, y = _data(spec)
+        init = spec.init(jax.random.PRNGKey(5))
+
+        norms = {}
+
+        for cap in (0.0, 1e-3):
+            cfg = RNCConfig.from_dict(
+                {"rnc_order": 4, "alpha_gn": cap}, strict=True
+            )
+            trainer = Trainer(spec, x, y, cfg=cfg.to_minimize())
+            _state, logs = trainer.fit(trainer.initial_state(init), epochs=1)
+            norms[cap] = logs[0]
+
+        self.assertTrue(norms[1e-3].gated)
+        c1 = norms[0.0].c_norm[0]
+        self.assertLessEqual(
+            norms[1e-3].c_norm[3] / 24.0,
+            1e-3 * c1 * (1.0 + 1e-9),
+        )
+
+
+class AlphaCapParityTest(unittest.TestCase):
+    """R2: a malformed cap table must be rejected the same way on both paths.
+
+    The jit path never passes `alpha_n` to `rnce_coefficients`, so a short table
+    used to be rejected eagerly and silently ignored when `jit=True`.
+    """
+
+    @staticmethod
+    def _run(jit, alpha_n):
+        spec = _spec(width=(6, 6))
+        x, y = _data(spec)
+        cfg = D.MinimizeConfig(order=3, lam0=1e-3, jit=jit, alpha_n=alpha_n)
+        trainer = Trainer(spec, x, y, cfg=cfg)
+
+        return trainer.epoch(trainer.initial_state())
+
+    def test_short_table_is_rejected_on_both_paths(self):
+        for jit in (False, True):
+            with self.subTest(jit=jit):
+                with self.assertRaises(ValueError) as ctx:
+                    self._run(jit, (0.0,))
+
+                self.assertIn("indexed by n-1", str(ctx.exception))
+
+    def test_scalar_table_is_rejected_on_both_paths(self):
+        for jit in (False, True):
+            with self.subTest(jit=jit):
+                with self.assertRaises(TypeError):
+                    self._run(jit, 0.5)
+
+    def test_full_all_zero_table_is_accepted_on_both_paths(self):
+        for jit in (False, True):
+            with self.subTest(jit=jit):
+                _state, logs = self._run(jit, (0.0, 0.0, 0.0))
+
+                self.assertEqual(logs.gated, ())
 
 
 class FreezeMaskTest(unittest.TestCase):

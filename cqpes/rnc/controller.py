@@ -192,6 +192,25 @@ def guess_curve_length(
     return min(max(t, cfg.t_guess_floor), 1.0)
 
 
+def increase_lambda(lam: float, cfg: ControllerConfig) -> float:
+    """The "raise the damping" branch (``2 * lam``, Eq. 40), with one guard.
+
+    A rejected direction multiplies ``lambda``; at ``lambda = 0`` that leaves it
+    at zero and the outer loop can never escape a singular system.  The escape
+    value is ``lambda = 1`` -- the textbook Marquardt starting point, and
+    dimensionless when ``adaptive_scaling`` is on -- not ``lam_floor``: the
+    floor is many decades below anything that can regularize a singular
+    ``J^T J``, so escaping there would need ~25 doubling rounds before the
+    damping does anything.
+    """
+    lam_next = min(cfg.inc_factor * lam, cfg.lam_max)
+
+    if lam_next > 0.0:
+        return lam_next
+
+    return min(max(1.0, cfg.lam_floor, cfg.lam_min), cfg.lam_max)
+
+
 def update_lambda(
     lam: float,
     rho: float,
@@ -200,10 +219,10 @@ def update_lambda(
 ) -> float:
     """Damping update of an accepted step (Eq. 40, with the v2.4 guards)."""
     if cfg.relax_lambda_only_on_full_step and t < 1.0:
-        return min(cfg.inc_factor * lam, cfg.lam_max)
+        return increase_lambda(lam, cfg)
 
     if rho < 0.25:
-        return min(cfg.inc_factor * lam, cfg.lam_max)
+        return increase_lambda(lam, cfg)
 
     if rho > 0.75:
         return max(lam / cfg.dec_factor, max(cfg.lam_floor, cfg.lam_min))
@@ -230,6 +249,11 @@ class Controller:
             return delta_c > 0.0
 
         return delta_c > 0.0 and rho > self.cfg.eta_acc
+
+    # -- damping ------------------------------------------------------- #
+    def increase(self, lam: float) -> float:
+        """``2 * lam`` (Eq. 40) with the ``lam = 0`` escape (see the module fn)."""
+        return increase_lambda(lam, self.cfg)
 
     # -- one trial ----------------------------------------------------- #
     def trial(

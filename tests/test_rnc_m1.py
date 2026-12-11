@@ -342,6 +342,56 @@ class DefectOrderTest(unittest.TestCase):
                 self.assertLess(a_k, 1e-5 * a_2)
 
 
+class AlphaCapTableTest(unittest.TestCase):
+    """The cap table must be fail-loud: `alpha_n[n-1]` caps order `n`.
+
+    A too-short table used to be zero-padded, i.e. silently reinterpreted as
+    "no caps"; that is how an off-by-one in the config broadcaster stayed
+    invisible (see `tests/test_rnc_m3.py::AlphaCapTest`).
+    """
+
+    def test_short_table_is_rejected(self):
+        residual_fn, taylor, flat, r = sine_problem()
+        J = jax.jacrev(residual_fn)(flat)
+        s = 1.0 / r.shape[0]
+        JJ, rhs = G.normal_equations(J, r, s)
+        chol = G.factor(G.damped_matrix(JJ, 1e-8))
+
+        # K = 4 needs 4 entries; 3 are accepted silently before the fix
+        with self.assertRaises(ValueError):
+            G.rnc_coefficients(
+                taylor, flat, rhs, K=4, chol=chol, scale=s,
+                alpha_n=[0.0, 1e-6, 1e-6],
+            )
+
+    def test_scalar_is_rejected(self):
+        residual_fn, taylor, flat, r = sine_problem()
+        J = jax.jacrev(residual_fn)(flat)
+        s = 1.0 / r.shape[0]
+        JJ, rhs = G.normal_equations(J, r, s)
+        chol = G.factor(G.damped_matrix(JJ, 1e-8))
+
+        with self.assertRaises(TypeError):
+            G.rnc_coefficients(
+                taylor, flat, rhs, K=2, chol=chol, scale=s, alpha_n=1e-6
+            )
+
+    def test_full_table_still_works(self):
+        residual_fn, taylor, flat, r = sine_problem()
+        J = jax.jacrev(residual_fn)(flat)
+        s = 1.0 / r.shape[0]
+        JJ, rhs = G.normal_equations(J, r, s)
+        chol = G.factor(G.damped_matrix(JJ, 1e-8))
+
+        res = G.rnc_coefficients(
+            taylor, flat, rhs, K=4, chol=chol, scale=s,
+            alpha_n=[0.0, 0.0, 1e-6, 1e-6],
+        )
+
+        # entry n-1 caps order n: entries 2 and 3 -> orders 3 and 4
+        self.assertEqual(sorted(res.gated), [3, 4])
+
+
 class RecursionMutationTest(unittest.TestCase):
     """Mutation check: the defect-order test must be able to *fail*.
 

@@ -71,7 +71,12 @@ class MinimizeConfig:
     gn_chunk: Optional[int] = None
     #: compile the heavy part of an epoch (assembly, coefficients, trial loss)
     #: with ``jax.jit``.  Only ``Trainer`` implements it (the generic driver's
-    #: Python control flow cannot be traced); see ``Trainer`` for details.
+    #: Python control flow cannot be traced).  The jitted epoch takes the same
+    #: *decisions* as the eager one (``sigma``, ``loss_t``, ``lam_scale``, the
+    #: stopping criteria) but is not bit-identical over many iterations: the
+    #: reduction order differs by ~1e-7 relative, which can flip a trust ratio
+    #: sitting on a threshold and hence the ``lambda`` branch.  Use ``False``
+    #: for bit-reproducible trajectories.
     jit: bool = False
     scale: Optional[float] = None  # None -> 1/M (objective 1/2 mean(r^2))
     alpha_n: Optional[Sequence[float]] = None
@@ -245,7 +250,7 @@ def step(
     # gives non-finite coefficients; treat it like a failed factorization:
     # raise the damping and rebuild the direction (classic LM does the same).
     if not bool(jnp.all(jnp.isfinite(cs[0]))):
-        lam_next = min(controller.cfg.inc_factor * lam, controller.cfg.lam_max)
+        lam_next = controller.increase(lam)
 
         return StepResult(
             flat=flat,
@@ -313,7 +318,7 @@ def step(
             )
 
         if decision.exhausted:
-            lam_next = min(controller.cfg.inc_factor * lam, controller.cfg.lam_max)
+            lam_next = controller.increase(lam)
 
             return StepResult(
                 flat=flat,

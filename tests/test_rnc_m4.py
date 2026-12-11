@@ -48,6 +48,80 @@ class RetiredEngineTest(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
+class DocConsistencyTest(unittest.TestCase):
+    """D5: the documented cap-table convention must match the code.
+
+    The convention is `caps[n-1]` caps order `n` (index 0 is a placeholder).
+    Three documents said "indexed by `n`" for two rounds, which is exactly the
+    mistake that produced the off-by-one C1 -- so pin the wording.
+    """
+
+    #: phrases that mean the wrong (1-based) convention
+    STALE = (
+        "indexed by `n`",
+        "indexed by ``n``",
+        "Requires ``alpha_gn=None``",
+        "Requires `alpha_gn=None`",
+    )
+
+    def _sources(self):
+        for root, _dirs, files in os.walk(os.path.join(REPO, "cqpes")):
+            for name in files:
+                if name.endswith(".py"):
+                    yield os.path.join(root, name)
+
+        yield os.path.join(REPO, "README.md")
+
+    def test_no_stale_wording(self):
+        offenders = []
+
+        for path in self._sources():
+            with open(path) as f:
+                text = f.read()
+
+            for phrase in self.STALE:
+                if phrase in text:
+                    offenders.append((os.path.relpath(path, REPO), phrase))
+
+        self.assertEqual(offenders, [], f"stale convention wording: {offenders}")
+
+    def test_the_convention_is_stated_somewhere(self):
+        with open(os.path.join(REPO, "README.md")) as f:
+            readme = f.read()
+
+        self.assertIn("indexed by `n - 1`", readme)
+
+    def test_bit_identical_claim_is_scoped_to_the_classic_engine(self):
+        """E1: the rewritten JAX engine cannot be bit-identical to v2.4.0."""
+        with open(os.path.join(REPO, "README.md")) as f:
+            readme = f.read()
+
+        for line in readme.splitlines():
+            if "bit-identical" not in line:
+                continue
+
+            for engine in ("rnc-lm", "JAX"):
+                self.assertNotIn(engine, line, line)
+
+    def test_cap_convention_has_a_single_wording(self):
+        """E3: `geometry` / `trainer` must import `CAP_INDEX_NOTE`, not copy it."""
+        from cqpes.rnc.config import CAP_INDEX_NOTE
+
+        for name in ("geometry.py", "trainer.py"):
+            with open(os.path.join(REPO, "cqpes", "rnc", name)) as f:
+                source = f.read()
+
+            with self.subTest(module=name):
+                self.assertIn("CAP_INDEX_NOTE", source)
+                self.assertNotIn(
+                    "indexed by n-1 (entry n-1 caps order n)",
+                    source,
+                    "the convention wording must come from cqpes.rnc.config",
+                )
+
+        self.assertIn("entry n-1 caps order n", CAP_INDEX_NOTE)
+
+
 class TransferFreezeMaskTest(unittest.TestCase):
     """`_freeze_mask` freezes layers exactly like `layer.trainable = False`."""
 
