@@ -253,7 +253,18 @@ present the `lm` defaults are used, so old configs keep working.
 
 The engine is announced in the training log (`[ENGINE] tf_levenberg_marquardt`
 or `[ENGINE] cqpes.rnc`).  The config **schema is engine specific** -- RNC
-fields are never read by the `lm` engine, and vice versa.  The two engines live
+fields are never read by the `lm` engine, and vice versa.
+
+> **GPU usage.** `rnc-lm` fits in JAX, and its checkpoints are Keras'
+> HDF5 *weight schema* (`model/layers/<layer>/vars/{0,1}`) written directly with
+> `h5py` (`cqpes.utils.weights.save_arrays`), so a JAX fit imports no
+> TensorFlow at all. Where TF is used next to JAX (`cqpes transfer` loading a
+> parent, `cqpes test`/`export` reading a checkpoint) it is initialised with its
+> GPU *hidden* (`tf.config.set_visible_devices([], "GPU")`), so it cannot
+> reserve the card the JAX engine is running on. `lm` keeps the GPU for
+> TensorFlow, which *is* that engine. No environment variables
+> (`TF_FORCE_GPU_ALLOW_GROWTH`, `XLA_PYTHON_CLIENT_*`) are needed for either
+> path, and checkpoints stay interchangeable with every earlier release.  The two engines live
 in different stacks: `cqpes.rnc` is JAX-only (TensorFlow is touched only to
 serialize the checkpoint), `lm` is the classic TensorFlow path.  The old
 vendored TF fork of RNC-LM (v2.4/v2.5 `cqpes.lm`) has been **removed** in 3.0;

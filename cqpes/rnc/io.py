@@ -3,10 +3,13 @@
 Two directions, both around the ``ParamSpec`` -> ``params`` dict:
 
 * **Keras** -- for checkpoints and for the export path the repo already
-  consumes (``ckpt/model_epoch_*_val_mse_*.weights.h5``).  Existing workspaces
-  store their variables under a ``model/`` group because the trainer wrapped
-  the network in ``ModelWrapper`` (``self.model = net``); a checkpoint can only
-  be loaded with the same nesting, so :func:`checkpoint_shell` reproduces it.
+  consumes (``ckpt/model_epoch_*_val_mse_*.weights.h5``).  The file is Keras'
+  HDF5 *weight schema* (``model/layers/<layer>/vars/{0,1}``), which
+  :mod:`cqpes.utils.weights` writes with :mod:`h5py` directly: importing
+  TensorFlow here would create a CUDA context in the middle of a JAX fit (TF
+  2.x then reserves most of the device).  :func:`checkpoint_shell` still builds
+  a real ``keras.Model`` for the tests that verify the schema is
+  Keras-loadable, and for callers that want a Keras object.
 * **equinox / jaxpip** -- the deployment path.  ``jaxpip``'s
   ``PolynomialNeuralNetwork`` uses ``eqx.nn.Linear``, whose weight is the
   *transpose* of Keras' kernel; :func:`to_equinox_weights` does that
@@ -22,7 +25,14 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..utils.weights import keras2, load_weights_into, save_weights, wrap_model
+from ..utils.weights import (
+    keras2,
+    load_arrays,
+    load_weights_into,
+    save_arrays,
+    save_weights,
+    wrap_model,
+)
 from .spec import ParamSpec, Params
 
 __all__ = [
@@ -141,14 +151,14 @@ def save_keras_checkpoint(
     spec: ParamSpec,
     path: str,
 ) -> str:
-    """Write ``params`` as a legacy-compatible ``*.weights.h5``."""
-    inner = _build_keras_model(spec)
+    """Write ``params`` as a Keras-compatible ``*.weights.h5``.
 
-    return save_weights(inner, path, weights=to_keras_weights(params, spec))
+    Written with :mod:`h5py` (see :func:`cqpes.utils.weights.save_arrays`), so
+    the JAX training loop never imports TensorFlow.
+    """
+    return save_arrays(path, to_keras_weights(params, spec))
 
 
 def load_keras_checkpoint(path: str, spec: ParamSpec) -> Params:
-    """Read a legacy ``*.weights.h5`` (with the ``model/`` nesting) into params."""
-    shell = load_weights_into(_build_keras_model(spec), path, (None, spec.input_dim))
-
-    return from_keras_weights(shell.model.get_weights(), spec)
+    """Read a ``*.weights.h5`` (Keras nesting) into params, without TensorFlow."""
+    return from_keras_weights(load_arrays(path), spec)

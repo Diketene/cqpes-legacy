@@ -291,219 +291,187 @@ def _find_eqx_path(root: str) -> Optional[str]:
 # --------------------------------------------------------------------------- #
 # weight loading (TF checkpoints, C++ header, Keras h5, JaxPIP eqx)
 # --------------------------------------------------------------------------- #
-def _load_weights_from_ckpt(
-    net: Any,
-    parent: str,
-) -> str:
+# --------------------------------------------------------------------------- #
+# parent weights as arrays (framework-free)
+#
+# The JAX engine needs the *numbers*, not a Keras model: building one imports
+# TensorFlow, which creates a CUDA context in the middle of a JAX refit.  So
+# every source is read into a flat ``[W0, b0, W1, b1, ...]`` list in Keras'
+# ``get_weights()`` order, and only the classic engine (which *is* TF) puts them
+# back into a model.  The legacy full-model ``*.h5`` is the one source that
+# still needs TensorFlow -- it imports it on demand, with the GPU hidden.
+# --------------------------------------------------------------------------- #
+def _spec_for(parent: _ParentModel):
+    from cqpes.rnc.spec import ParamSpec
+
+    return ParamSpec.from_network_config(
+        parent.network, input_dim=len(parent.p_min) - 1
+    )
+
+
+def _params_from_ckpt(
+    parent: _ParentModel,
+    spec: Any,
+) -> Tuple[List[np.ndarray], str]:
     from cqpes.utils.train import find_best_checkpoint
-    from cqpes.utils.weights import load_weights_into
+    from cqpes.utils.weights import load_arrays
 
-    ckpt_path, _ = find_best_checkpoint(parent)
-    load_weights_into(net, ckpt_path, input_shape=(None, net.input_shape[-1]))
+    path, _ = find_best_checkpoint(parent.path)
 
-    return ckpt_path
+    return load_arrays(path), path
 
 
-def _load_weights_from_cpp_header(
-    net: Any,
-    parent: str,
-) -> str:
-    header_dir = os.path.join(parent, "cpp_header")
+def _params_from_cpp_header(
+    parent: _ParentModel,
+    spec: Any,
+) -> Tuple[List[np.ndarray], str]:
+    header_dir = os.path.join(parent.path, "cpp_header")
+
     if not os.path.isdir(header_dir):
-        header_dir = parent
+        header_dir = parent.path
 
-    n_dense = len(net.layers)
-    for idx, layer in enumerate(net.layers):
+    shapes = spec.shapes()
+    arrays: List[np.ndarray] = []
+
+    for idx in range(spec.n_layers):
         w_path = os.path.join(header_dir, f"w{idx + 1}.inc")
         b_path = os.path.join(header_dir, f"b{idx + 1}.inc")
+
         if not (os.path.exists(w_path) and os.path.exists(b_path)):
             raise FileNotFoundError(
                 f"Missing header weights for Dense layer {idx} in {header_dir}. "
-                f"Expected {n_dense} pairs of w*.inc/b*.inc."
+                f"Expected {spec.n_layers} pairs of w*.inc/b*.inc."
             )
+
+        fan_in, fan_out = shapes[f"W{idx}"]
         w_flat = _read_inc(w_path)
         b = _read_inc(b_path)
-        if w_flat.size != layer.units * layer.input_shape[-1]:
+
+        if w_flat.size != fan_in * fan_out:
             raise ValueError(
                 f"Shape mismatch in {w_path}: got {w_flat.size} values, "
-                f"expected {layer.units * layer.input_shape[-1]}."
+                f"expected {fan_in * fan_out}."
             )
-        W = w_flat.reshape(layer.units, layer.input_shape[-1]).T
-        layer.set_weights([W, b])
-    return header_dir
+
+        arrays += [w_flat.reshape(fan_out, fan_in).T, b]  # .inc stores (out, in)
+
+    return arrays, header_dir
 
 
-def _load_weights_from_h5(
-    net: Any,
-    parent: str,
-) -> str:
-    import tensorflow as tf
+def _params_from_h5(
+    parent: _ParentModel,
+    spec: Any,
+) -> Tuple[List[np.ndarray], str]:
+    """Legacy full Keras model (``export/model.h5``) -- the only TF source.
+
+    TensorFlow is imported here, on demand, and with its GPU hidden.  When the
+    classic engine is running TF already owns the device, so the setup is
+    skipped (``set_visible_devices`` after initialisation would change device
+    placement mid-run).
+    """
+    import sys
 
     h5_path = _find_file(
-        parent,
+        parent.path,
         ["export/model.h5", "model.h5", "export/*.h5", "*.h5"],
     )
+
     if h5_path is None:
-        raise FileNotFoundError(f"No Keras .h5 model found under '{parent}'.")
+        raise FileNotFoundError(f"No Keras .h5 model found under '{parent.path}'.")
+
+    if "tensorflow" not in sys.modules:
+        from cqpes._env import _setup_tensorflow
+
+        _setup_tensorflow(gpu_policy="hidden")
+
+    import tensorflow as tf
+
     src = tf.keras.models.load_model(h5_path, compile=False)
-    weights = src.get_weights()
-    if len(weights) != len(net.get_weights()):
+    weights = [np.asarray(w) for w in src.get_weights()]
+
+    if len(weights) != 2 * spec.n_layers:
         raise ValueError(
-            f"Weight count mismatch between {h5_path} and the rebuilt network: "
-            f"{len(weights)} vs {len(net.get_weights())}."
+            f"Weight count mismatch between {h5_path} and the network: "
+            f"{len(weights)} vs {2 * spec.n_layers}."
         )
-    net.set_weights(weights)
-    return h5_path
+
+    return weights, h5_path
 
 
-def _load_eqx_model(
-    eqx_path: str,
-    basis: str,
-    alpha: float,
-    network: NetworkConfig,
-) -> Any:
-    """Load a JaxPIP ``.eqx`` file.
-
-    ``PolynomialNeuralNetwork.save`` writes a JSON hyper-parameter header
-    followed by ``eqx.tree_serialise_leaves`` output, so the file must be
-    read as a stream: consume the first line, then deserialise the leaves.
-    """
-    from cqpes._env import _setup_jax
-
-    _setup_jax()
-
-    import equinox as eqx
-    import jax
-    from jax import numpy as jnp
-    from jaxpip.descriptor import PolynomialDescriptor
-    from jaxpip.model import PolynomialNeuralNetwork
-
-    with open(eqx_path, "rb") as f:
-        header = json.loads(f.readline().decode("utf-8"))
-        hidden_layers = [int(x) for x in header.get("hidden_layers", network.layers)]
-        activation = header.get("activation", network.activation)
-        eqx_alpha = float(header.get("alpha", alpha))
-        decay_kernel = header.get("decay_kernel", "morse")
-
-        descriptor = PolynomialDescriptor.from_file(
-            basis_file=basis,
-            alpha=eqx_alpha,
-            decay_kernel=decay_kernel,
-            dtype=jnp.float64,
-        )
-        skeleton = PolynomialNeuralNetwork(
-            descriptor=descriptor,
-            hidden_layers=hidden_layers,
-            key=jax.random.PRNGKey(0),
-            activation=activation,
-        )
-        model = eqx.tree_deserialise_leaves(f, skeleton)
-
-    if hidden_layers != list(network.layers):
-        raise ValueError(
-            f"Exported .eqx hidden layers {hidden_layers} do not match the "
-            f"parent architecture {network.layers}."
-        )
-    return model
-
-
-def _read_eqx_scaling(
-    eqx_path: str,
-    basis: str,
-    alpha: float,
-    network: NetworkConfig,
-) -> Tuple[np.ndarray, np.ndarray, float, float]:
-    model = _load_eqx_model(eqx_path, basis, alpha, network)
-    return (
-        np.asarray(model.scaler.p_min),
-        np.asarray(model.scaler.p_max),
-        float(np.asarray(model.scaler.V_min)),
-        float(np.asarray(model.scaler.V_max)),
-    )
-
-
-def _load_weights_from_eqx(
-    net: Any,
-    parent: str,
-    basis: Optional[str],
-    alpha: float,
-    network: NetworkConfig,
-) -> str:
+def _params_from_eqx(
+    parent: _ParentModel,
+    spec: Any,
+) -> Tuple[List[np.ndarray], str]:
     import equinox as eqx
 
-    eqx_path = _find_eqx_path(parent)
+    eqx_path = _find_eqx_path(parent.path)
+
     if eqx_path is None:
-        raise FileNotFoundError(f"No exported .eqx model found under '{parent}'.")
-    if basis is None:
+        raise FileNotFoundError(f"No exported .eqx model found under '{parent.path}'.")
+
+    if parent.basis is None:
         raise RuntimeError(
             "Loading weights from an exported JaxPIP .eqx requires the basis "
             "file (.json.gz).  Set 'transfer.basis' in the config."
         )
 
-    model = _load_eqx_model(eqx_path, basis, alpha, network)
-
-    linear_layers = [
+    model = _load_eqx_model(eqx_path, parent.basis, parent.alpha, parent.network)
+    linear = [
         layer for layer in model.layers.layers if isinstance(layer, eqx.nn.Linear)
     ]
-    if len(linear_layers) != len(net.layers):
+
+    if len(linear) != spec.n_layers:
         raise ValueError(
-            f"Layer count mismatch: eqx has {len(linear_layers)} linear layers, "
-            f"rebuilt network has {len(net.layers)}."
+            f"Layer count mismatch: eqx has {len(linear)} linear layers, the "
+            f"network has {spec.n_layers}."
         )
-    for dense, linear in zip(net.layers, linear_layers):
-        # eqx stores (out, in); Keras stores (in, out)
-        dense.set_weights(
-            [
-                np.asarray(linear.weight, dtype=np.float64).T,
-                np.asarray(linear.bias, dtype=np.float64),
-            ]
-        )
-    return eqx_path
+
+    arrays: List[np.ndarray] = []
+
+    for layer in linear:
+        # eqx stores (out, in), Keras stores (in, out)
+        arrays += [
+            np.asarray(layer.weight, dtype=np.float64).T,
+            np.asarray(layer.bias, dtype=np.float64),
+        ]
+
+    return arrays, eqx_path
 
 
-def _load_parent_weights(
-    net: Any,
+#: ``auto`` tries these in order; the first that yields weights wins
+_PARENT_SOURCES = (
+    ("ckpt", _params_from_ckpt),
+    ("cpp_header", _params_from_cpp_header),
+    ("h5", _params_from_h5),
+    ("jaxpip", _params_from_eqx),
+)
+
+
+def _load_parent_arrays(
     parent: _ParentModel,
-    init_from: str,
-) -> str:
-    if init_from == "ckpt":
-        return _load_weights_from_ckpt(net, parent.path)
-    if init_from == "cpp_header":
-        return _load_weights_from_cpp_header(net, parent.path)
-    if init_from == "h5":
-        return _load_weights_from_h5(net, parent.path)
-    if init_from == "jaxpip":
-        return _load_weights_from_eqx(
-            net,
-            parent.path,
-            parent.basis,
-            parent.alpha,
-            parent.network,
-        )
+    init_from: str = "auto",
+) -> Tuple[List[np.ndarray], str]:
+    """Read the parent weights as a flat list (Keras ``get_weights()`` order)."""
+    spec = _spec_for(parent)
+    sources = dict(_PARENT_SOURCES)
 
     if init_from != "auto":
-        raise ValueError(f"Unknown init_from value: {init_from!r}")
+        if init_from not in sources:
+            raise ValueError(f"Unknown init_from value: {init_from!r}")
+
+        arrays, path = sources[init_from](parent, spec)
+        print(f"  [{'PARENT':^10}] Loaded weights from {init_from}: {path}")
+
+        return arrays, path
 
     errors: List[str] = []
-    for name, func in [
-        ("ckpt", lambda: _load_weights_from_ckpt(net, parent.path)),
-        ("cpp_header", lambda: _load_weights_from_cpp_header(net, parent.path)),
-        ("h5", lambda: _load_weights_from_h5(net, parent.path)),
-        (
-            "jaxpip",
-            lambda: _load_weights_from_eqx(
-                net,
-                parent.path,
-                parent.basis,
-                parent.alpha,
-                parent.network,
-            ),
-        ),
-    ]:
+
+    for name, reader in _PARENT_SOURCES:
         try:
-            path = func()
+            arrays, path = reader(parent, spec)
             print(f"  [{'PARENT':^10}] Loaded weights from {name}: {path}")
-            return path
+
+            return arrays, path
         except Exception as exc:  # try the next source
             errors.append(f"  - {name}: {type(exc).__name__}: {exc}")
 
@@ -511,6 +479,14 @@ def _load_parent_weights(
         "Could not load parent weights from any source under "
         f"'{parent.path}':\n" + "\n".join(errors)
     )
+
+
+def _load_parent_weights(net: Any, parent: _ParentModel, init_from: str) -> str:
+    """Fill a Keras model with the parent weights (classic engine only)."""
+    arrays, path = _load_parent_arrays(parent, init_from)
+    net.set_weights(arrays)
+
+    return path
 
 
 # --------------------------------------------------------------------------- #
@@ -639,6 +615,17 @@ def _weighting_mode(config: "TransferConfig") -> str:
     return "objective" if config.rnc_lm is not None else "log"
 
 
+def _layer_summary(spec: Any, unfreeze_last: int) -> List[str]:
+    """The same strings `_freeze_except_last` prints, without a Keras model."""
+    first_free = max(spec.n_layers - int(unfreeze_last), 0)
+
+    return [
+        f"{i}:{spec.widths[i]}->{spec.widths[i + 1]} "
+        f"{'trainable' if i >= first_free else 'frozen'}"
+        for i in range(spec.n_layers)
+    ]
+
+
 def _freeze_mask(spec, unfreeze_last: int) -> "np.ndarray":
     """Boolean flat mask that freezes every layer but the last ``unfreeze_last``.
 
@@ -663,13 +650,13 @@ def _run_transfer_rnc(
     opts: Any,
     parent: Any,
     dataset: Any,
-    net: Any,
+    spec: Any,
+    params: Dict[str, np.ndarray],
+    init_source: str,
     X: np.ndarray,
     y: np.ndarray,
     V: np.ndarray,
     weights: np.ndarray,
-    trainable_layers: List[str],
-    n_trainable: int,
     before: Dict[str, float],
     has_forces: bool,
     weighting: Optional[str],
@@ -682,15 +669,14 @@ def _run_transfer_rnc(
         )
 
     from cqpes.rnc import functional as F
-    from cqpes.rnc import io as IO
-    from cqpes.rnc.spec import ParamSpec
     from cqpes.rnc.trainer import TrainingSession
 
-    spec = ParamSpec.from_network_config(parent.network, input_dim=X.shape[1])
-
-    # parent weights (already loaded into the keras net by `_load_parent_weights`)
-    params = IO.from_keras_weights(net.get_weights(), spec)
     freeze = _freeze_mask(spec, opts.unfreeze_last)
+    trainable_layers = _layer_summary(spec, opts.unfreeze_last)
+    n_trainable = int((~freeze).sum())
+
+    print(f"  [{'FREEZE':^10}] {', '.join(trainable_layers)}")
+    print(f"  [{'FREEZE':^10}] trainable parameters: {n_trainable}")
 
     print(
         f"  [{'ENGINE':^10}] cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
@@ -765,6 +751,7 @@ def _run_transfer_rnc(
             "note": "weights enter the fitted residual (sqrt(w) * (y - pred))",
         },
         "init_from": opts.init_from,
+        "init_source": init_source,
         "n_points": int(dataset.n_samples),
         "n_trainable_parameters": int((~freeze).sum()),
         "n_frozen_parameters": int(freeze.sum()),
@@ -810,21 +797,12 @@ def run_transfer(
     config: TransferConfig,
     weighting: Optional[str] = None,
 ) -> None:
-    # lazy import
-    from cqpes._env import _setup_tensorflow
-
-    _setup_tensorflow(use_gpu=True)
-
-    import tensorflow as tf
-    from tensorflow.keras.callbacks import EarlyStopping, TensorBoard
-
     from cqpes.pipeline.train import (
         _evaluate_weights,
         _load_weighting_func,
         _normalise_weights_per_split,
         _save_indices,
     )
-    from cqpes.utils.model import PIPNNForceModel, build_network
 
     opts = config.transfer
 
@@ -926,8 +904,66 @@ def run_transfer(
     )
 
     # ------------------------------------------------------------------ #
-    # 4. build parent network and load its weights
     # ------------------------------------------------------------------ #
+    # 4. engine routing, before any framework object exists
+    #
+    # The JAX path needs the parent *numbers*, not a Keras model: importing
+    # TensorFlow here would create a CUDA context (TF 2.x then reserves most of
+    # the device) and force the Keras-2 shim, for what is a weight read.
+    # ------------------------------------------------------------------ #
+    has_forces = dataset.F is not None
+
+    if config.rnc_lm is not None:
+        from cqpes.rnc import functional as F
+        from cqpes.rnc import io as rnc_io
+
+        spec = _spec_for(parent)
+        arrays, init_source = _load_parent_arrays(parent, opts.init_from)
+        params = rnc_io.from_keras_weights(arrays, spec)
+
+        V_parent = V_min + (
+            np.asarray(F.predict(params, spec, X)).reshape(-1) + 1.0
+        ) * (V_max - V_min) / 2.0
+        before = _ecef_metrics(V, V_parent, weights)
+        print(
+            f"  [{'PARENT':^10}] before TL: "
+            f"RMSE={before['rmse_eV'] * 1e3:.4f} meV, "
+            f"wRMSE={before['wrmse_eV'] * 1e3:.4f} meV"
+        )
+
+        _run_transfer_rnc(
+            config=config,
+            opts=opts,
+            parent=parent,
+            dataset=dataset,
+            spec=spec,
+            params=params,
+            init_source=init_source,
+            X=X,
+            y=y,
+            V=V,
+            weights=weights,
+            before=before,
+            has_forces=has_forces,
+            weighting=weighting,
+        )
+
+        return
+
+    # ------------------------------------------------------------------ #
+    # 5. classic LM: TensorFlow *is* the engine, so it owns the device here
+    # ------------------------------------------------------------------ #
+    from cqpes._env import _setup_tensorflow
+
+    # before ``cqpes.utils.model``: importing it imports TensorFlow, and the
+    # Keras-2 binding has to be in place first
+    _setup_tensorflow(use_gpu=True)
+
+    from cqpes.utils.model import PIPNNForceModel, build_network
+
+    import tensorflow as tf
+    from tensorflow.keras.callbacks import EarlyStopping, TensorBoard
+
     net = build_network(
         TrainConfig(
             data=config.data,
@@ -962,10 +998,8 @@ def run_transfer(
     )
 
     # ------------------------------------------------------------------ #
-    # 5. packed inputs / targets (energy | force) + sqrt(w)
+    # 5.5 packed inputs / targets (energy | force) + sqrt(w)
     # ------------------------------------------------------------------ #
-    has_forces = dataset.F is not None
-
     if has_forces:
         if dataset.dp is None:
             raise RuntimeError(
@@ -1021,31 +1055,6 @@ def run_transfer(
     model = inner
     model.build((None, fit_x.shape[1]))
 
-    # ------------------------------------------------------------------ #
-    # 5.5 engine routing: `rnc-lm` runs the JAX engine (TensorFlow is only
-    # used above, to load the parent weights), `lm` keeps the classic path.
-    # ------------------------------------------------------------------ #
-    if config.rnc_lm is not None:
-        _run_transfer_rnc(
-            config=config,
-            opts=opts,
-            parent=parent,
-            dataset=dataset,
-            net=net,
-            X=X,
-            y=y,
-            V=V,
-            weights=weights,
-            trainable_layers=trainable_layers,
-            n_trainable=n_trainable,
-            before=before,
-            has_forces=has_forces,
-            weighting=weighting,
-        )
-
-        return
-
-    # ------------------------------------------------------------------ #
     # 6. LM engine (must be given explicitly)
     #
     # The parent's training settings are deliberately NOT inherited: the LM

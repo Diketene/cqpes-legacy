@@ -195,9 +195,10 @@ def _run_rnc_engine(
     Kept separate from the classic-LM body so that *no* ``rnc-lm`` field can
     leak into that path (and none of its fields into this one).  Everything it
     needs from the data set is already numpy: ``fit_x``/``fit_y`` (packed
-    targets), per-split mean-1 ``weights`` and the split indices.  The old
-    ``cqpes.lm`` training engine is *not* imported here; TensorFlow appears
-    only through ``cqpes.rnc.io`` when the checkpoint is written.
+    targets), per-split mean-1 ``weights`` and the split indices.  Neither the
+    retired ``cqpes.lm`` engine nor TensorFlow is imported here: the checkpoint
+    is written as Keras' HDF5 schema directly with :mod:`h5py`
+    (``cqpes.utils.weights.save_arrays``), so a JAX fit owns the GPU alone.
     """
     if has_forces:
         raise NotImplementedError(
